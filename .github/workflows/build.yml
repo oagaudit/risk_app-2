@@ -1,0 +1,30 @@
+# สร้างโปรแกรมทั้ง Windows และ macOS อัตโนมัติบน GitHub (ไม่ต้องมีเครื่อง Windows)
+# วิธีใช้: push โค้ดขึ้น GitHub > แท็บ Actions > Build apps > Run workflow > ดาวน์โหลดจาก Artifacts
+name: Build apps
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt -r requirements-build.txt
+      - run: python build.py
+      - name: Self-test (Windows)
+        if: runner.os == 'Windows'
+        run: dist\RiskAssessment\RiskAssessment.exe --selftest
+      - name: Self-test (macOS)
+        if: runner.os == 'macOS'
+        run: dist/RiskAssessment.app/Contents/MacOS/RiskAssessment --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RiskAssessment-${{ runner.os }}
+          path: dist/RiskAssessment-*.zip
