@@ -6,6 +6,14 @@ import threading
 import webbrowser
 from pathlib import Path
 
+# หน้าต่าง Command Prompt ของ Windows (ภาษาอังกฤษ) พิมพ์ภาษาไทยไม่ได้ -> บังคับใช้ UTF-8
+for _s in (sys.stdout, sys.stderr):
+    if _s is not None and hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 if False:  # ให้ PyInstaller เห็นไลบรารีที่ app.py ใช้ (app.py ถูกแนบเป็นไฟล์ ไม่ได้ถูกวิเคราะห์)
     import openpyxl, pandas, plotly.express, xlrd  # noqa
     from core import criteria, data_io, export, paths, sample_data, scoring  # noqa

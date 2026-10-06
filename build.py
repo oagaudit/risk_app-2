@@ -7,6 +7,14 @@ import shutil
 import subprocess
 import sys
 
+# หน้าต่าง Command Prompt ของ Windows (ภาษาอังกฤษ) พิมพ์ภาษาไทยไม่ได้ -> บังคับใช้ UTF-8
+for _s in (sys.stdout, sys.stderr):
+    if _s is not None and hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 NAME = "RiskAssessment"
 SEP = os.pathsep  # Windows ';'  macOS/Linux ':'
 
