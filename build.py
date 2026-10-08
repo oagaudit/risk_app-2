@@ -33,6 +33,18 @@ args = [
 for mod in ["matplotlib", "scipy", "torch", "tensorflow", "IPython", "jupyter", "notebook",
             "sklearn", "cv2", "PyQt5", "PyQt6", "PySide6", "tkinter", "sympy", "numba", "bokeh"]:
     args += ["--exclude-module", mod]
+# PyThaiNLP (ตัดคำภาษาไทย): แนบเฉพาะพจนานุกรมและคำหยุดที่ใช้ ไม่เอาคลังข้อมูลขนาดใหญ่ (~60 MB)
+try:
+    import pythainlp
+    corpus = os.path.join(os.path.dirname(pythainlp.__file__), "corpus")
+    for f in ["words_th.txt", "stopwords_th.txt", "default_db.json"]:
+        if os.path.exists(os.path.join(corpus, f)):
+            args += ["--add-data", f"{os.path.join(corpus, f)}{SEP}pythainlp/corpus"]
+    args += ["--collect-submodules", "pythainlp.tokenize", "--collect-submodules", "pythainlp.corpus",
+             "--collect-submodules", "pythainlp.util"]
+except ImportError:
+    print("ไม่พบ pythainlp — โปรแกรมจะใช้การแยกคำแบบง่าย")
+
 if platform.system() == "Darwin":
     args += ["--windowed"]                 # ได้ RiskAssessment.app
 if os.path.exists("icon.ico") and platform.system() == "Windows":

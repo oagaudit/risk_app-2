@@ -16,8 +16,10 @@ import streamlit as st
 
 from core import data_io as dio
 from core.criteria import (AMOUNT_PRESETS, DEFAULT_CONFIG, LEVELS_3, PM1_FACTORS, PM1_KEYS, PM2_FACTORS,
-                           PM2_KEYS, load_config, save_config, validate_pm2_values)
+                           PM2_KEYS, ensure_topics, load_config, save_config, validate_pm2_values)
 from core.export import build_workbook
+from core import search as srch
+from core import tagging as tg
 from core.sample_data import sample_excel_bytes
 from core.scoring import (compute_pm1_auto, compute_pm2_auto, draft_pm1_summary, draft_pm2_summary,
                           pm1_scores, pm2_scores)
@@ -118,8 +120,9 @@ if "contracts_base" not in ss:
 ss.setdefault("upload_counter", 0)
 ss.setdefault("flash", None)
 ss.setdefault("fy_filter", "ทั้งหมด")
-ss.setdefault("pm2_params", {"agencies": None, "min_amount": 0.0, "top_k": 30})
-cfg = ss.cfg
+ss.setdefault("pm2_params", {"agencies": None, "min_amount": 0.0, "top_k": 30, "keyword": ""})
+ss.pm2_params.setdefault("keyword", "")
+cfg = ensure_topics(ss.cfg)
 
 
 def persistent_widget(widget_fn, label, state_dict, field, **kwargs):
@@ -142,7 +145,8 @@ def get_contracts():
     c = base
     if ss.fy_filter != "ทั้งหมด":
         c = c[c["fiscal_year"] == int(ss.fy_filter)]
-    return dio.apply_categories(c, ss.method_map, ss.fund_map)
+    c = dio.apply_categories(c, ss.method_map, ss.fund_map)
+    return tg.tag_contracts(c, cfg.get("topics", {}))  # เพิ่มคอลัมน์หมวดเรื่อง
 
 
 def highlight_top(df, rank_col, n):
@@ -211,6 +215,9 @@ def pm2_selection(contracts, pm1_sc):
         agencies = list(pm1_sc.head(cfg["pm1"]["select_top_n"])["agency"]) if pm1_sc is not None else []
         p["agencies"] = agencies
     sel = contracts[contracts["agency"].isin(agencies) & (contracts["amount"] >= p["min_amount"])]
+    kws = srch.parse_keywords(p.get("keyword", ""))
+    if kws:  # กรองเฉพาะสัญญาเรื่องที่สนใจ
+        sel = srch.search(sel, kws).drop(columns="matched")
     if p["top_k"]:
         sel = sel.sort_values("amount", ascending=False).groupby("agency", sort=False).head(int(p["top_k"]))
     return sel
@@ -245,7 +252,7 @@ def pm2_current_scores():
 st.sidebar.title("ประเมินความเสี่ยง")
 st.sidebar.caption("การตรวจสอบการจัดให้ได้มาซึ่งทรัพย์สินและการบริหารทรัพย์สินของรัฐ")
 PAGES = ["1. นำเข้าข้อมูล", "2. ปม.1 คัดเลือกหน่วยรับตรวจ", "3. ปม.2 คัดเลือกสัญญา", "4. ส่งออกรายงาน",
-         "5. ตั้งค่าเกณฑ์"]
+         "5. ตั้งค่าเกณฑ์", "6. ค้นหาตามเรื่อง", "7. จัดหมวดเรื่องสัญญา (Tag)"]
 page = st.sidebar.radio("ขั้นตอน", PAGES, label_visibility="collapsed")
 st.sidebar.divider()
 if ss.contracts_base is not None:
@@ -476,8 +483,8 @@ def page_import():
                                          "fund_map": ss.fund_map}, ensure_ascii=False, indent=1), encoding="utf-8")
 
     with st.expander("ดูข้อมูลสัญญาทั้งหมด"):
-        show = c[["agency", "project", "contract_no", "date", "vendor", "amount", "method_cat", "fund_cat"]]
-        st.dataframe(show.rename(columns={"agency": "หน่วยงาน", "project": "โครงการ", "contract_no": "เลขที่",
+        show = c[["agency", "main_tag", "project", "contract_no", "date", "vendor", "amount", "method_cat", "fund_cat"]]
+        st.dataframe(show.rename(columns={"agency": "หน่วยงาน", "main_tag": "หมวด", "project": "โครงการ", "contract_no": "เลขที่",
                                           "date": "วันที่ลงนาม", "vendor": "คู่สัญญา", "amount": "วงเงิน",
                                           "method_cat": "วิธีจัดหา", "fund_cat": "แหล่งเงิน"}),
                      width="stretch", hide_index=True,
@@ -593,10 +600,14 @@ def page_pm2():
     all_ag = list(pm1_sc["agency"]) if pm1_sc is not None else sorted(c["agency"].unique())
     ss.pm2_params["agencies"] = [a for a in ss.pm2_params["agencies"] if a in all_ag]
 
+    if ss.pm2_params.get("from_search"):
+        st.info(ss.pm2_params.pop("from_search"))
     c1, c2, c3 = st.columns([3, 1, 1])
     with c1:
         persistent_widget(st.multiselect, "หน่วยรับตรวจที่คัดเลือกจาก ปม.1 (เรียงตามคะแนน)", ss.pm2_params,
                           "agencies", options=all_ag)
+        persistent_widget(st.text_input, "กรองเฉพาะเรื่อง (คำค้นในชื่อโครงการ คั่นด้วย , — เว้นว่าง = ทุกเรื่อง)",
+                          ss.pm2_params, "keyword", placeholder="เช่น ที่ปรึกษา, สื่อการเรียน")
     with c2:
         persistent_widget(st.number_input, "วงเงินขั้นต่ำ (บาท)", ss.pm2_params, "min_amount",
                           min_value=0.0, step=100000.0, format="%.0f")
@@ -710,6 +721,285 @@ def page_export():
         st.success("โหลดแล้ว")
 
 
+# ====================================================================== หน้า 6
+def page_search():
+    st.header("6. ค้นหาสัญญาตามเรื่องที่สนใจ")
+    st.caption("ค้นจากชื่อโครงการในชุดข้อมูลทุกหน่วยงานที่นำเข้า เช่น จ้างที่ปรึกษา หรือผลิตสื่อการเรียนการสอน "
+               "เพื่อดูว่าหน่วยงานใดมีเรื่องนั้น จำนวนเท่าไร วงเงินเท่าไร")
+    c = get_contracts()
+    if c is None or c.empty:
+        st.info("กรุณานำเข้าข้อมูลที่หน้า “1. นำเข้าข้อมูล” ก่อน")
+        return
+    topics = cfg["topics"]
+    ss.setdefault("search_state", {"topic": "— พิมพ์คำค้นเอง —", "keywords": "", "exclude": "", "mode": "any",
+                                   "fields": ["ชื่อโครงการ"], "agencies": [], "min_amount": 0.0})
+    stt = ss.search_state
+
+    # ---------------- เงื่อนไขค้นหา
+    CUSTOM = "— พิมพ์คำค้นเอง —"
+    c1, c2 = st.columns([2, 3])
+    opts = [CUSTOM] + list(topics)
+    topic = c1.selectbox("เรื่องที่บันทึกไว้", opts, index=opts.index(stt["topic"]) if stt["topic"] in opts else 0,
+                         help="เลือกชุดคำค้นที่บันทึกไว้ หรือพิมพ์คำค้นเอง")
+    if topic != stt["topic"]:
+        stt["topic"] = topic
+        if topic != CUSTOM:
+            stt["keywords"] = "\n".join(tg.topic_keywords(topics[topic]))
+            stt["exclude"] = ", ".join(tg.topic_excludes(topics[topic]))
+            ss.pop("s_exclude", None)
+        ss.pop("kw_box", None)
+    kw_text = c2.text_area("คำค้น (บรรทัดละคำ หรือคั่นด้วย ,)", stt["keywords"], height=110, key="kw_box",
+                           help="ใส่หลายคำแทนคำพ้องหรือคำที่สะกดต่างกัน เช่น สื่อการเรียน / สื่อการสอน / ผลิตสื่อ "
+                                "ไม่สนใจช่องว่างและตัวพิมพ์เล็ก-ใหญ่")
+    stt["keywords"] = kw_text
+
+    def sw(col, fn, label, field, **kw):  # วิดเจ็ตที่จำค่าได้เมื่อสลับหน้า
+        key = f"s_{field}"
+        if key not in ss:
+            ss[key] = stt[field]
+        stt[field] = col(label, key=key, **kw) if fn is None else fn(label, key=key, **kw)
+
+    with st.expander("ตัวกรองเพิ่มเติม"):
+        c1, c2 = st.columns(2)
+        sw(c1.radio, None, "เงื่อนไข", "mode", options=["any", "all"], horizontal=True,
+           format_func={"any": "พบคำใดคำหนึ่ง", "all": "ต้องพบทุกคำ"}.get)
+        sw(c2.multiselect, None, "ค้นในช่อง", "fields", options=["ชื่อโครงการ", "ชื่อคู่สัญญา"])
+        stt["fields"] = stt["fields"] or ["ชื่อโครงการ"]
+        sw(c1.text_input, None, "ไม่เอารายการที่มีคำ (คั่นด้วย ,)", "exclude", placeholder="เช่น ห้องประชุม")
+        sw(c2.number_input, None, "วงเงินขั้นต่ำ (บาท)", "min_amount", min_value=0.0, step=100000.0, format="%.0f")
+        all_ag = sorted(c["agency"].unique())
+        if "s_agencies" in ss:
+            ss["s_agencies"] = [a for a in ss["s_agencies"] if a in all_ag]
+        stt["agencies"] = [a for a in stt["agencies"] if a in all_ag]
+        sw(st.multiselect, None, "เฉพาะหน่วยงาน (เว้นว่าง = ทุกหน่วยงาน)", "agencies", options=all_ag)
+
+    keywords = srch.parse_keywords(kw_text)
+    if not keywords:
+        st.info("เลือกเรื่องที่บันทึกไว้ หรือพิมพ์คำค้นอย่างน้อย 1 คำ")
+        _topic_manager(topics, keywords)
+        return
+
+    base = c[c["amount"] >= stt["min_amount"]]
+    if stt["agencies"]:
+        base = base[base["agency"].isin(stt["agencies"])]
+    fields = [{"ชื่อโครงการ": "project", "ชื่อคู่สัญญา": "vendor"}[f] for f in stt["fields"]]
+    found = srch.search(base, keywords, srch.parse_keywords(stt["exclude"]), stt["mode"], fields)
+    summary = srch.summarize_by_agency(found)
+
+    # ---------------- ผลลัพธ์
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("สัญญาที่พบ", f"{len(found):,}")
+    m2.metric("หน่วยงานที่มีเรื่องนี้", f"{len(summary)} / {c['agency'].nunique()}")
+    m3.metric("วงเงินรวม (ล้านบาท)", f"{found['amount'].sum() / 1e6:,.2f}")
+    m4.metric("คู่สัญญา (ไม่ซ้ำ)", found["vendor_key"].nunique() if not found.empty else 0)
+    if found.empty:
+        st.warning("ไม่พบสัญญาที่ตรงกับคำค้น ลองใช้คำที่สั้นลงหรือเพิ่มคำพ้อง")
+        _topic_manager(topics, keywords)
+        return
+    title = stt["topic"] if stt["topic"] != CUSTOM else ", ".join(keywords)
+
+    st.subheader("สรุปรายหน่วยงาน")
+    c1, c2 = st.columns([3, 2])
+    c1.dataframe(summary.rename(columns={"agency": "หน่วยงาน", "n": "สัญญา", "total": "วงเงินรวม",
+                                         "max": "วงเงินสูงสุด", "vendors": "คู่สัญญา",
+                                         "top_vendor": "คู่สัญญาที่พบบ่อย", "methods": "วิธีจัดหา"}),
+                 hide_index=True, width="stretch",
+                 column_config={"วงเงินรวม": st.column_config.NumberColumn(format="%,.0f"),
+                                "วงเงินสูงสุด": st.column_config.NumberColumn(format="%,.0f")})
+    chart = summary.assign(**{"ชื่อ": summary["agency"].str.slice(0, 35), "ล้านบาท": summary["total"] / 1e6})
+    fig = px.bar(chart.iloc[::-1], x="ล้านบาท", y="ชื่อ", orientation="h", text="n",
+                 labels={"ชื่อ": "", "ล้านบาท": "วงเงินรวม (ล้านบาท)"}, height=max(260, 34 * len(chart)),
+                 color_discrete_sequence=["#1F4E79"])
+    fig.update_traces(texttemplate="%{text} สัญญา", textposition="outside", cliponaxis=False)
+    fig.update_layout(margin=dict(l=0, r=40, t=10, b=0))
+    c2.plotly_chart(fig, width="stretch")
+
+    st.subheader("รายการสัญญาที่พบ")
+    show = found.sort_values("amount", ascending=False)[
+        ["agency", "project", "contract_no", "date", "vendor", "amount", "method_cat", "matched"]]
+    st.dataframe(show.rename(columns={"agency": "หน่วยงาน", "project": "ชื่อโครงการ", "contract_no": "เลขที่",
+                                      "date": "วันที่ลงนาม", "vendor": "คู่สัญญา", "amount": "วงเงิน",
+                                      "method_cat": "วิธีจัดหา", "matched": "คำที่พบ"}),
+                 hide_index=True, width="stretch", height=420,
+                 column_config={"วงเงิน": st.column_config.NumberColumn(format="%,.2f"),
+                                "วันที่ลงนาม": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                "ชื่อโครงการ": st.column_config.TextColumn(width="large")})
+
+    c1, c2 = st.columns(2)
+    c1.download_button("ดาวน์โหลดผลค้นหา (Excel)", srch.results_excel(title, keywords, summary, found),
+                       f"ค้นหา_{title[:30]}.xlsx", type="primary")
+    if c2.button("นำไปประเมินใน ปม.2 (เฉพาะหน่วยงานและเรื่องนี้)"):
+        ss.pm2_params["agencies"] = list(summary["agency"])
+        ss.pm2_params["keyword"] = ", ".join(keywords)
+        for k in ("w_agencies", "w_keyword"):
+            ss.pop(k, None)
+        ss.pm2_params["from_search"] = f"กรองจากหน้าค้นหา: เรื่อง “{title}” ใน {len(summary)} หน่วยงาน"
+        c2.success("ตั้งค่าแล้ว ไปที่ “3. ปม.2 คัดเลือกสัญญา” ที่แถบด้านซ้าย")
+    _topic_manager(topics, keywords)
+
+
+def _topic_manager(topics, keywords):
+    with st.expander("บันทึก / ลบ ชุดคำค้น"):
+        c1, c2 = st.columns([3, 1])
+        name = c1.text_input("ชื่อเรื่อง", placeholder="เช่น จ้างที่ปรึกษา", key="topic_name")
+        c2.write("")
+        c2.write("")
+        if c2.button("บันทึกคำค้นปัจจุบัน", disabled=not (name.strip() and keywords)):
+            topics[name.strip()] = tg.make_topic(keywords, srch.parse_keywords(ss.search_state.get("exclude", "")))
+            save_config(cfg)
+            ss.search_state["topic"] = name.strip()
+            st.rerun()
+        if topics:
+            c1, c2 = st.columns([3, 1])
+            dl = c1.selectbox("ลบเรื่อง", list(topics), key="topic_del")
+            c2.write("")
+            c2.write("")
+            if c2.button("ลบ"):
+                topics.pop(dl, None)
+                save_config(cfg)
+                st.rerun()
+        st.caption("ชุดคำค้นบันทึกไว้ในเครื่อง ใช้ได้ทั้งหน้าค้นหาและตัวกรองใน ปม.2")
+
+
+
+# ====================================================================== หน้า 7
+def page_tags():
+    st.header("7. จัดหมวดเรื่องของสัญญา (Tag)")
+    st.caption("ระบบติดหมวดให้ทุกสัญญาจากคำในชื่อโครงการ ตามกฎในตารางด้านล่าง (ชุดเดียวกับหน้าค้นหา) "
+               "แล้วส่งออก Excel ที่มีคอลัมน์ “หมวดหลัก” ไว้ใช้ตัวกรอง (Filter) บน Excel")
+    c = get_contracts()
+    if c is None or c.empty:
+        st.info("กรุณานำเข้าข้อมูลที่หน้า “1. นำเข้าข้อมูล” ก่อน")
+        return
+    topics = cfg["topics"]
+    with st.expander("ขั้นตอนใช้งานหน้านี้"):
+        st.markdown(
+            "1. ดูภาพรวมด้านล่างว่าติดหมวดแล้วกี่ % และเหลือ “ยังไม่จัดหมวด” กี่สัญญา\n"
+            "2. เลื่อนลงไปที่ **ช่วยตั้งหมวดใหม่** ดูคำที่พบบ่อยในสัญญาที่ยังไม่จัดหมวด → เลือกคำ ตั้งชื่อหมวด → **เพิ่มหมวด**\n"
+            "3. ถ้าหมวดไหนติดผิด เปิด **กฎการจัดหมวด** แก้คำค้น/คำยกเว้น/ลำดับ แล้วกด **บันทึกกฎการจัดหมวด**\n"
+            "4. กด **ดาวน์โหลด Excel** → ชีต “สัญญาพร้อมหมวด” ใช้ตัวกรองที่คอลัมน์ “หมวดหลัก” บน Excel ได้ทันที\n"
+            "5. รายงาน ปม.1/ปม.2 (หน้า 4) ชีต “ข้อมูลประกอบ” ก็มีคอลัมน์หมวดเรื่องด้วย")
+    st.caption(f"ใช้กฎการจัดหมวดอยู่ {len(topics)} หมวด")
+
+    # ---------------- กฎการจัดหมวด
+    with st.expander("กฎการจัดหมวด (แก้ไข/เพิ่ม/ลบได้)", expanded=False):
+        st.caption("หมวดหลัก = หมวดแรกจากบนลงล่างที่ตรง ถ้าต้องการเปลี่ยนลำดับ แก้ตัวเลขในคอลัมน์ลำดับ · "
+                   "คำยกเว้น = ถ้าชื่อโครงการมีคำนี้ จะไม่ติดหมวดนั้น · เพิ่มแถวได้ที่ท้ายตาราง ลบได้โดยเลือกแถวแล้วกดลบ")
+        rules = pd.DataFrame([{"ลำดับ": i + 1, "หมวด": n, "คำค้น": ", ".join(tg.topic_keywords(v)),
+                               "คำยกเว้น": ", ".join(tg.topic_excludes(v))} for i, (n, v) in enumerate(topics.items())])
+        ed = st.data_editor(rules, num_rows="dynamic", hide_index=True, width="stretch", key="rules_editor",
+                            column_config={
+                                "ลำดับ": st.column_config.NumberColumn(width="small", min_value=1, step=1),
+                                "หมวด": st.column_config.TextColumn(width="medium", required=True),
+                                "คำค้น": st.column_config.TextColumn("คำค้น (คั่นด้วย ,)", width="large"),
+                                "คำยกเว้น": st.column_config.TextColumn("คำยกเว้น (คั่นด้วย ,)")})
+        b1, b2 = st.columns([1, 2])
+        if b2.button("เพิ่มหมวดเริ่มต้นที่ขาดไปกลับมา", help="ไม่ลบหมวดที่สร้างเอง"):
+            for n, v in srch.DEFAULT_TOPICS.items():
+                topics.setdefault(n, v)
+            save_config(cfg)
+            ss.pop("rules_editor", None)
+            st.rerun()
+        if b1.button("บันทึกกฎการจัดหมวด", type="primary"):
+            ed = ed.dropna(subset=["หมวด"])
+            ed = ed[ed["หมวด"].astype(str).str.strip() != ""]
+            ed["ลำดับ"] = pd.to_numeric(ed["ลำดับ"], errors="coerce").fillna(999)
+            new = {}
+            for _, r in ed.sort_values("ลำดับ", kind="stable").fillna("").iterrows():
+                kws = srch.parse_keywords(str(r["คำค้น"]))
+                if kws:
+                    new[str(r["หมวด"]).strip()] = tg.make_topic(kws, srch.parse_keywords(str(r["คำยกเว้น"])))
+            cfg["topics"] = new
+            save_config(cfg)
+            ss.pop("rules_editor", None)
+            st.rerun()
+
+    # ---------------- ภาพรวม
+    n_tag = int((c["main_tag"] != tg.UNTAGGED).sum())
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("สัญญาทั้งหมด", f"{len(c):,}")
+    m2.metric("ติดหมวดแล้ว", f"{n_tag:,} ({n_tag / len(c):.0%})")
+    m3.metric("ยังไม่จัดหมวด", f"{len(c) - n_tag:,}")
+    m4.metric("สัญญาที่อยู่หลายหมวด", int((c["n_tags"] > 1).sum()))
+
+    summ = c.groupby("main_tag").agg(n=("amount", "size"), total=("amount", "sum"),
+                                     agencies=("agency", "nunique")).sort_values("total", ascending=False)
+    c1, c2 = st.columns([2, 3])
+    c1.dataframe(summ.reset_index().rename(columns={"main_tag": "หมวดหลัก", "n": "สัญญา", "total": "วงเงินรวม",
+                                                    "agencies": "หน่วยงาน"}),
+                 hide_index=True, width="stretch",
+                 column_config={"วงเงินรวม": st.column_config.NumberColumn(format="%,.0f")})
+    chart = summ.reset_index().assign(**{"ล้านบาท": summ["total"].values / 1e6})
+    fig = px.bar(chart.iloc[::-1], x="ล้านบาท", y="main_tag", orientation="h", text="n",
+                 labels={"main_tag": "", "ล้านบาท": "วงเงินรวม (ล้านบาท)"}, height=max(280, 30 * len(chart)),
+                 color_discrete_sequence=["#1F4E79"])
+    fig.update_traces(texttemplate="%{text} สัญญา", textposition="outside", cliponaxis=False)
+    fig.update_layout(margin=dict(l=0, r=50, t=10, b=0))
+    c2.plotly_chart(fig, width="stretch")
+
+    st.subheader("หมวดเรื่อง × หน่วยงาน")
+    metric = st.radio("แสดง", ["จำนวนสัญญา", "วงเงิน (ล้านบาท)"], horizontal=True, label_visibility="collapsed")
+    pv = pd.pivot_table(c, index="main_tag", columns="agency", values="amount",
+                        aggfunc="count" if metric == "จำนวนสัญญา" else "sum", fill_value=0)
+    if metric != "จำนวนสัญญา":
+        pv = (pv / 1e6).round(2)
+    st.dataframe(pv, width="stretch")
+
+    # ---------------- รายการสัญญา
+    st.subheader("รายการสัญญาพร้อมหมวด")
+    c1, c2, c3 = st.columns(3)
+    f_tag = c1.multiselect("หมวด", list(summ.index))
+    f_ag = c2.multiselect("หน่วยงาน", sorted(c["agency"].unique()))
+    f_type = c3.multiselect("ประเภทการจัดหา", sorted(c["ptype"].unique()))
+    v = c
+    if f_tag:
+        v = v[v["tags"].map(lambda t: any(x in t.split(" | ") for x in f_tag))]
+    if f_ag:
+        v = v[v["agency"].isin(f_ag)]
+    if f_type:
+        v = v[v["ptype"].isin(f_type)]
+    st.dataframe(v[["agency", "main_tag", "tags", "tag_hits", "ptype", "subject", "vendor", "amount"]].rename(
+        columns={"agency": "หน่วยงาน", "main_tag": "หมวดหลัก", "tags": "หมวดทั้งหมด", "tag_hits": "คำที่พบ",
+                 "ptype": "ประเภท", "subject": "ชื่องาน", "vendor": "คู่สัญญา", "amount": "วงเงิน"}),
+        hide_index=True, width="stretch", height=380,
+        column_config={"วงเงิน": st.column_config.NumberColumn(format="%,.0f"),
+                       "ชื่องาน": st.column_config.TextColumn(width="large")})
+    st.download_button("ดาวน์โหลด Excel (สัญญาพร้อมคอลัมน์หมวด + ตารางสรุป)", tg.tagged_excel(c, topics),
+                       "สัญญาพร้อมหมวดเรื่อง.xlsx", type="primary")
+
+    # ---------------- ช่วยตั้งหมวดใหม่
+    st.subheader("ช่วยตั้งหมวดใหม่จากคำที่พบบ่อย")
+    scope = st.radio("ตัดคำจาก", ["สัญญาที่ยังไม่จัดหมวด", "สัญญาทั้งหมด"], horizontal=True)
+    src = c[c["main_tag"] == tg.UNTAGGED] if scope == "สัญญาที่ยังไม่จัดหมวด" else c
+    if src.empty:
+        st.success("ทุกสัญญาติดหมวดแล้ว")
+        return
+    terms = tg.frequent_terms(src["subject"], tg.agency_stopwords(c["agency"].unique()), top=40)
+    if not tg.HAS_THAI_NLP:
+        st.caption("ยังไม่ได้ติดตั้ง PyThaiNLP จึงแยกคำแบบง่าย (pip install pythainlp เพื่อตัดคำภาษาไทยได้แม่นขึ้น)")
+    if terms.empty:
+        st.info("ไม่พบคำที่ซ้ำกันตั้งแต่ 2 สัญญาขึ้นไป ดูรายการด้านบนแล้วเพิ่มหมวดเองได้")
+        return
+    c1, c2 = st.columns([3, 2])
+    c1.dataframe(terms, hide_index=True, width="stretch", height=360,
+                 column_config={"ตัวอย่าง": st.column_config.TextColumn(width="large")})
+    with c2:
+        st.markdown("**สร้างหมวดใหม่**")
+        name = st.text_input("ชื่อหมวด", key="new_tag_name", placeholder="เช่น บำรุงรักษาเครื่องแม่ข่าย")
+        picks = st.multiselect("เลือกคำจากตาราง", list(terms["คำ"]), key="new_tag_words")
+        extra = st.text_input("คำอื่นเพิ่มเติม (คั่นด้วย ,)", key="new_tag_extra")
+        kws = picks + srch.parse_keywords(extra)
+        if kws:
+            st.caption(f"จะติดหมวดนี้ให้ {len(srch.search(c, kws)):,} สัญญา")
+        if st.button("เพิ่มหมวด", disabled=not (name.strip() and kws)):
+            topics[name.strip()] = kws
+            save_config(cfg)
+            for k in ("new_tag_name", "new_tag_words", "new_tag_extra", "rules_editor"):
+                ss.pop(k, None)
+            st.rerun()
+
+
+
 # ====================================================================== หน้า 5
 def page_settings():
     st.header("5. ตั้งค่าเกณฑ์การประเมิน")
@@ -770,10 +1060,10 @@ def page_settings():
         save_config(new)
         st.success("บันทึกเกณฑ์แล้ว ผลการประเมินทุกหน้าจะคำนวณใหม่")
     if c2.button("คืนค่าเกณฑ์ตามแนวทาง"):
-        ss.cfg = copy.deepcopy(DEFAULT_CONFIG) | {"org": cfg["org"]}
+        ss.cfg = copy.deepcopy(DEFAULT_CONFIG) | {"org": cfg["org"], "topics": cfg["topics"]}
         save_config(ss.cfg)
         st.rerun()
 
 
 {PAGES[0]: page_import, PAGES[1]: page_pm1, PAGES[2]: page_pm2, PAGES[3]: page_export,
- PAGES[4]: page_settings}[page]()
+ PAGES[4]: page_settings, PAGES[5]: page_search, PAGES[6]: page_tags}[page]()

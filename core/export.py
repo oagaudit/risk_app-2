@@ -277,10 +277,11 @@ def _sheet_criteria(wb, cfg):
 
 def _sheet_data(wb, contracts: pd.DataFrame, pm1_detail: pd.DataFrame):
     ws = wb.create_sheet("ข้อมูลประกอบ")
-    cols = [("agency", "หน่วยรับตรวจ"), ("project", "ชื่อโครงการ"), ("contract_no", "เลขที่สัญญา"),
+    cols = [("agency", "หน่วยรับตรวจ"), ("main_tag", "หมวดเรื่อง"), ("project", "ชื่อโครงการ"), ("contract_no", "เลขที่สัญญา"),
             ("date", "วันที่"), ("vendor", "คู่สัญญา"), ("amount", "วงเงิน (บาท)"),
             ("method", "วิธีจัดหา (ต้นฉบับ)"), ("method_cat", "กลุ่มวิธีจัดหา"),
             ("fund", "แหล่งเงิน (ต้นฉบับ)"), ("fund_cat", "กลุ่มแหล่งเงิน")]
+    cols = [(k, t) for k, t in cols if k in contracts.columns]
     for j, (_, t) in enumerate(cols, start=1):
         _box(ws, 1, j, 1, j, t)
     for i, r in enumerate(contracts.itertuples(index=False), start=2):
@@ -294,7 +295,8 @@ def _sheet_data(wb, contracts: pd.DataFrame, pm1_detail: pd.DataFrame):
                 c.number_format = "#,##0.00"
             if k == "date":
                 c.number_format = "dd/mm/yyyy"
-    widths = [35, 50, 14, 12, 35, 16, 22, 22, 22, 22]
+    cols = [(k, t) for k, t in cols if k in contracts.columns]
+    widths = [35, 26, 50, 14, 12, 35, 16, 22, 22, 22, 22]
     for j, w in enumerate(widths, start=1):
         ws.column_dimensions[L(j)].width = w
     ws.freeze_panes = "A2"

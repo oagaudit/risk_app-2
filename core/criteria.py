@@ -119,12 +119,26 @@ def _merge(base: dict, extra: dict) -> dict:
 
 
 def load_config() -> dict:
+    from .search import DEFAULT_TOPICS
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cfg["topics"] = copy.deepcopy(DEFAULT_TOPICS)
     if CONFIG_PATH.exists():
         try:
-            return _merge(DEFAULT_CONFIG, json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg = _merge(cfg, {k: v for k, v in saved.items() if k != "topics"})
+            if isinstance(saved.get("topics"), dict) and saved["topics"]:  # ว่าง = ใช้หมวดเริ่มต้น
+                cfg["topics"] = saved["topics"]
         except Exception:
             pass
-    return copy.deepcopy(DEFAULT_CONFIG)
+    return cfg
+
+
+def ensure_topics(cfg: dict) -> dict:
+    """กันกรณีกฎการจัดหมวดหาย/ว่าง (เช่น แอปเปิดค้างไว้ตอนอัปเดตโค้ด หรือกดคืนค่าเกณฑ์) -> ใช้หมวดเริ่มต้น"""
+    from .search import DEFAULT_TOPICS
+    if not isinstance(cfg.get("topics"), dict) or not cfg["topics"]:
+        cfg["topics"] = copy.deepcopy(DEFAULT_TOPICS)
+    return cfg
 
 
 def save_config(cfg: dict) -> None:

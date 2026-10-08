@@ -16,7 +16,8 @@ for _s in (sys.stdout, sys.stderr):
 
 if False:  # ให้ PyInstaller เห็นไลบรารีที่ app.py ใช้ (app.py ถูกแนบเป็นไฟล์ ไม่ได้ถูกวิเคราะห์)
     import openpyxl, pandas, plotly.express, xlrd  # noqa
-    from core import criteria, data_io, export, paths, sample_data, scoring  # noqa
+    from core import criteria, data_io, export, paths, sample_data, scoring, search, tagging  # noqa
+    import pythainlp.tokenize, pythainlp.corpus  # noqa
 
 
 def base_dir() -> Path:
@@ -35,9 +36,10 @@ def selftest():
     """ตรวจว่าโปรแกรมที่ build แล้วมีไลบรารีครบ: RiskAssessment --selftest"""
     sys.path.insert(0, str(base_dir()))
     import openpyxl, pandas, plotly.express, streamlit, xlrd  # noqa
-    from core import criteria, data_io, export, sample_data, scoring  # noqa
+    from core import criteria, data_io, export, sample_data, scoring, search, tagging  # noqa
     from core.paths import DATA_DIR
-    print("SELFTEST OK", streamlit.__version__, "data:", DATA_DIR)
+    toks = tagging.tokenize("จ้างเหมาบำรุงรักษาระบบฐานข้อมูล")
+    print("SELFTEST OK", streamlit.__version__, "thai-nlp:", tagging.HAS_THAI_NLP, toks, "data:", DATA_DIR)
 
 
 def main():
