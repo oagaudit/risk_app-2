@@ -146,7 +146,7 @@ def get_contracts():
     if ss.fy_filter != "ทั้งหมด":
         c = c[c["fiscal_year"] == int(ss.fy_filter)]
     c = dio.apply_categories(c, ss.method_map, ss.fund_map)
-    return tg.tag_contracts(c, cfg.get("topics", {}))  # เพิ่มคอลัมน์หมวดเรื่อง
+    return tg.tag_contracts(c, cfg.get("topics", {}), ss.store.get("tags_manual"))  # เพิ่มคอลัมน์หมวดเรื่อง
 
 
 def highlight_top(df, rank_col, n):
@@ -967,37 +967,90 @@ def page_tags():
     st.download_button("ดาวน์โหลด Excel (สัญญาพร้อมคอลัมน์หมวด + ตารางสรุป)", tg.tagged_excel(c, topics),
                        "สัญญาพร้อมหมวดเรื่อง.xlsx", type="primary")
 
+    # ---------------- กำหนดหมวดเองรายสัญญา
+    st.subheader("กำหนดหมวดเองรายสัญญา")
+    manual = ss.store.setdefault("tags_manual", {})
+    view = c[(c["main_tag"] == tg.UNTAGGED) | (c["tag_source"] == "กำหนดเอง")]
+    if view.empty:
+        st.success("ทุกสัญญาติดหมวดแล้ว")
+    else:
+        st.caption("สำหรับสัญญาที่กฎคำค้นจับไม่ได้ หรือจัดหมวดผิด เลือกหมวดในคอลัมน์ “กำหนดหมวดเอง” "
+                   "(เลือกช่องว่างเพื่อยกเลิก) ระบบบันทึกให้อัตโนมัติ ค่าที่กำหนดเองจะใช้แทนกฎคำค้นเสมอ "
+                   "ถ้าต้องการแก้สัญญาที่ติดหมวดแล้ว ค้นหาสัญญานั้นในช่องด้านล่าง")
+        find = st.text_input("ค้นหาสัญญาที่ติดหมวดแล้วเพื่อแก้หมวด (พิมพ์คำในชื่อโครงการ)", key="manual_find")
+        if find.strip():
+            view = pd.concat([view, srch.search(c, srch.parse_keywords(find)).drop(columns="matched")]).drop_duplicates("key")
+        opts = [""] + list(topics)
+        tbl = pd.DataFrame({
+            "key": view["key"], "หน่วยงาน": view["agency"], "ชื่องาน": view["subject"],
+            "หมวดตามกฎ": view["tags"].where(view["tag_source"] != "กำหนดเอง", ""),
+            "กำหนดหมวดเอง": [manual.get(k, "") for k in view["key"]],
+        })
+        tbl["กำหนดหมวดเอง"] = tbl["กำหนดหมวดเอง"].where(tbl["กำหนดหมวดเอง"].isin(opts), "")
+        ekey = "manual_" + hashlib.md5(f"{list(tbl['key'])}{sorted(manual.items())}{opts}".encode()).hexdigest()[:10]
+        ed = st.data_editor(tbl, hide_index=True, width="stretch", key=ekey, column_order=list(tbl.columns[1:]),
+                            disabled=["หน่วยงาน", "ชื่องาน", "หมวดตามกฎ"],
+                            column_config={"ชื่องาน": st.column_config.TextColumn(width="large"),
+                                           "กำหนดหมวดเอง": st.column_config.SelectboxColumn(options=opts)})
+        changed = False
+        for k, v in zip(ed["key"], ed["กำหนดหมวดเอง"]):
+            v = v or ""
+            if v and manual.get(k) != v:
+                manual[k] = v
+                changed = True
+            elif not v and k in manual:
+                manual.pop(k)
+                changed = True
+        if changed:
+            save_store()
+            st.rerun()
+
     # ---------------- ช่วยตั้งหมวดใหม่
     st.subheader("ช่วยตั้งหมวดใหม่จากคำที่พบบ่อย")
     scope = st.radio("ตัดคำจาก", ["สัญญาที่ยังไม่จัดหมวด", "สัญญาทั้งหมด"], horizontal=True)
     src = c[c["main_tag"] == tg.UNTAGGED] if scope == "สัญญาที่ยังไม่จัดหมวด" else c
     if src.empty:
-        st.success("ทุกสัญญาติดหมวดแล้ว")
+        st.success("ไม่มีสัญญาที่ยังไม่จัดหมวด")
         return
     terms = tg.frequent_terms(src["subject"], tg.agency_stopwords(c["agency"].unique()), top=40)
     if not tg.HAS_THAI_NLP:
         st.caption("ยังไม่ได้ติดตั้ง PyThaiNLP จึงแยกคำแบบง่าย (pip install pythainlp เพื่อตัดคำภาษาไทยได้แม่นขึ้น)")
-    if terms.empty:
-        st.info("ไม่พบคำที่ซ้ำกันตั้งแต่ 2 สัญญาขึ้นไป ดูรายการด้านบนแล้วเพิ่มหมวดเองได้")
-        return
     c1, c2 = st.columns([3, 2])
-    c1.dataframe(terms, hide_index=True, width="stretch", height=360,
-                 column_config={"ตัวอย่าง": st.column_config.TextColumn(width="large")})
+    if terms.empty:
+        c1.info("ไม่พบคำที่ซ้ำกันตั้งแต่ 2 สัญญาขึ้นไป พิมพ์คำเองในช่องด้านขวาได้")
+    else:
+        c1.dataframe(terms, hide_index=True, width="stretch", height=360,
+                     column_config={"ตัวอย่าง": st.column_config.TextColumn(width="large")})
+    NEW = "➕ สร้างหมวดใหม่"
     with c2:
-        st.markdown("**สร้างหมวดใหม่**")
-        name = st.text_input("ชื่อหมวด", key="new_tag_name", placeholder="เช่น บำรุงรักษาเครื่องแม่ข่าย")
-        picks = st.multiselect("เลือกคำจากตาราง", list(terms["คำ"]), key="new_tag_words")
+        target = st.selectbox("เพิ่มคำเข้า", [NEW] + list(topics), key="new_tag_target",
+                              help="สร้างหมวดใหม่ หรือเพิ่มคำค้นเข้าหมวดที่มีอยู่แล้ว")
+        name = st.text_input("ชื่อหมวดใหม่", key="new_tag_name", placeholder="เช่น ผู้สอบบัญชี") if target == NEW else target
+        picks = st.multiselect("เลือกคำจากตาราง", list(terms["คำ"]) if not terms.empty else [], key="new_tag_words")
         extra = st.text_input("คำอื่นเพิ่มเติม (คั่นด้วย ,)", key="new_tag_extra")
         kws = picks + srch.parse_keywords(extra)
-        if kws:
-            st.caption(f"จะติดหมวดนี้ให้ {len(srch.search(c, kws)):,} สัญญา")
-        if st.button("เพิ่มหมวด", disabled=not (name.strip() and kws)):
-            topics[name.strip()] = kws
+        if st.button("บันทึกคำค้น", type="primary", disabled=not (name.strip() and kws)):
+            if target == NEW:
+                topics[name.strip()] = kws
+            else:
+                v = topics[target]
+                topics[target] = tg.make_topic(list(dict.fromkeys(tg.topic_keywords(v) + kws)), tg.topic_excludes(v))
             save_config(cfg)
-            for k in ("new_tag_name", "new_tag_words", "new_tag_extra", "rules_editor"):
+            for k in ("new_tag_name", "new_tag_words", "new_tag_extra", "rules_editor", "new_tag_target"):
                 ss.pop(k, None)
             st.rerun()
-
+    if kws:  # ดูก่อนบันทึก ว่าคำที่เลือกจะไปติดสัญญาไหนบ้าง
+        prev = srch.search(c, kws)
+        st.markdown(f"**ตัวอย่างผล:** คำที่เลือกจะติดหมวดนี้ให้ **{len(prev)} สัญญา** — ตรวจว่าตรงเรื่องจริงก่อนบันทึก")
+        if len(prev):
+            other = prev["main_tag"].ne(tg.UNTAGGED).sum()
+            if other:
+                st.warning(f"{other} สัญญาในนี้มีหมวดอยู่แล้ว ถ้าคำที่เลือกเป็นคำทั่วไป (เช่น ชื่อย่อหน่วยงาน) "
+                           "จะทำให้ติดหมวดผิด")
+            st.dataframe(prev[["agency", "main_tag", "matched", "subject"]].rename(columns={
+                "agency": "หน่วยงาน", "main_tag": "หมวดปัจจุบัน", "matched": "คำที่ตรง", "subject": "ชื่องาน"}),
+                hide_index=True, width="stretch", height=min(400, 40 + 35 * len(prev)),
+                column_config={"ชื่องาน": st.column_config.TextColumn(width="large")})
 
 
 # ====================================================================== หน้า 5

@@ -70,7 +70,13 @@ def procurement_type(subject: str) -> str:
 
 
 # ------------------------------------------------------------ ติดแท็ก
-def tag_contracts(contracts: pd.DataFrame, topics: dict) -> pd.DataFrame:
+def contract_key(r) -> str:
+    """รหัสอ้างอิงสัญญา (ใช้ร่วมกับ ปม.2) สำหรับจำหมวดที่ผู้ใช้กำหนดเอง"""
+    return f"{r['agency']}|{r['contract_no']}|{str(r['project'])[:80]}|{float(r['amount']):.2f}"
+
+
+def tag_contracts(contracts: pd.DataFrame, topics: dict, manual: dict = None) -> pd.DataFrame:
+    """manual = {รหัสสัญญา: หมวด} ที่ผู้ประเมินกำหนดเอง จะใช้แทนผลจากกฎคำค้น"""
     c = contracts.copy()
     c["subject"] = c["project"].map(clean_subject)
     c["ptype"] = c["subject"].map(procurement_type)
@@ -90,6 +96,16 @@ def tag_contracts(contracts: pd.DataFrame, topics: dict) -> pd.DataFrame:
     c["tags"] = [" | ".join(f) if f else UNTAGGED for f in tags]
     c["n_tags"] = [len(f) for f in tags]
     c["tag_hits"] = hits
+    c["tag_source"] = ["กฎคำค้น" if f else "" for f in tags]
+    c["key"] = c.apply(contract_key, axis=1) if len(c) else pd.Series(dtype=str)
+    if manual:
+        for i in c.index[c["key"].isin(manual.keys())]:
+            m = manual[c.at[i, "key"]]
+            rule_tags = [t for t in tags[c.index.get_loc(i)] if t != m]
+            c.at[i, "main_tag"] = m
+            c.at[i, "tags"] = " | ".join([m] + rule_tags)
+            c.at[i, "n_tags"] = 1 + len(rule_tags)
+            c.at[i, "tag_source"] = "กำหนดเอง"
     return c
 
 
@@ -121,6 +137,8 @@ _LOCATION = re.compile(r"(ตำบล|แขวง|อำเภอ|เขต\s*
 
 def _keep(t: str) -> bool:
     if not t or t.lower() in _STOP or t in _STOP or re.fullmatch(r"[\d.,๐-๙\-x×]+", t):
+        return False
+    if re.fullmatch(r"[ก-ฮ]{3,6}", t):  # ชื่อย่อ เช่น สปสช สพฐ ไม่บอกเรื่องของงาน
         return False
     if _THAI.search(t):
         return len(t) >= 2
@@ -186,6 +204,7 @@ def agency_stopwords(agencies) -> set:
 # ------------------------------------------------------------ ส่งออก
 TAG_EXPORT_COLS = [
     ("agency", "หน่วยงาน"), ("main_tag", "หมวดหลัก"), ("tags", "หมวดทั้งหมด"), ("tag_hits", "คำที่พบ"),
+    ("tag_source", "ที่มาของหมวด"),
     ("ptype", "ประเภทการจัดหา"), ("subject", "ชื่องาน (ตัดคำนำหน้า/วิธีจัดหา)"), ("project", "ชื่อโครงการเต็ม"),
     ("contract_no", "เลขที่สัญญา"), ("date", "วันที่ลงนาม"), ("vendor", "คู่สัญญา"), ("amount", "วงเงิน (บาท)"),
     ("method_cat", "วิธีจัดหา"), ("fund_cat", "แหล่งเงิน"),
@@ -225,12 +244,12 @@ def tagged_excel(tagged: pd.DataFrame, topics: dict) -> bytes:
                         cell.fill = head
             ws.freeze_panes = "B2" if ws.title != "สัญญาพร้อมหมวด" else "A2"
         ws = xw.sheets["สัญญาพร้อมหมวด"]
-        widths = [32, 26, 32, 22, 18, 55, 55, 14, 13, 35, 17, 20, 18]
+        widths = [32, 26, 32, 22, 12, 18, 55, 55, 14, 13, 35, 17, 20, 18]
         for i, w in enumerate(widths, start=1):
             ws.column_dimensions[ws.cell(1, i).column_letter].width = w
         for r in range(2, ws.max_row + 1):
-            ws.cell(r, 9).number_format = "dd/mm/yyyy"
-            ws.cell(r, 11).number_format = "#,##0.00"
+            ws.cell(r, 10).number_format = "dd/mm/yyyy"
+            ws.cell(r, 12).number_format = "#,##0.00"
         ws.auto_filter.ref = ws.dimensions  # ตัวกรองบน Excel
         for name in ("จำนวนสัญญาตามหมวด", "วงเงินตามหมวด"):
             w2 = xw.sheets[name]
