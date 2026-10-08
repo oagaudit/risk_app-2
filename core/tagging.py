@@ -75,8 +75,16 @@ def contract_key(r) -> str:
     return f"{r['agency']}|{r['contract_no']}|{str(r['project'])[:80]}|{float(r['amount']):.2f}"
 
 
+def clean_manual(manual) -> dict:
+    """เก็บเฉพาะหมวดที่เป็นข้อความจริง (ตัดค่าว่าง/NaN ที่อาจหลุดมาจากตาราง)"""
+    if not isinstance(manual, dict):
+        return {}
+    return {str(k): v.strip() for k, v in manual.items() if isinstance(v, str) and v.strip()}
+
+
 def tag_contracts(contracts: pd.DataFrame, topics: dict, manual: dict = None) -> pd.DataFrame:
     """manual = {รหัสสัญญา: หมวด} ที่ผู้ประเมินกำหนดเอง จะใช้แทนผลจากกฎคำค้น"""
+    manual = clean_manual(manual)
     c = contracts.copy()
     c["subject"] = c["project"].map(clean_subject)
     c["ptype"] = c["subject"].map(procurement_type)
