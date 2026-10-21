@@ -60,6 +60,18 @@ def load_store():
     return store
 
 
+def stored_summary(sec, n):
+    """ข้อความสรุปที่ผู้ใช้แก้ไว้ — ใช้ได้เฉพาะเมื่อจำนวนที่เสนอคัดเลือกยังเท่าเดิม ถ้าเปลี่ยนจำนวนให้ใช้ร่างใหม่"""
+    text = st.session_state.store.get(f"{sec}_summary") or ""
+    return text if text and st.session_state.store.get(f"{sec}_summary_n") == n else ""
+
+
+def keep_summary(sec, text, n):
+    st.session_state.store[f"{sec}_summary"] = text
+    st.session_state.store[f"{sec}_summary_n"] = n
+    save_store()
+
+
 def save_store():
     STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
     STORE_PATH.write_text(json.dumps(st.session_state.store, ensure_ascii=False, indent=1, default=str),
@@ -599,7 +611,7 @@ def _pm1_editor(levels, auto, sa):
 def _pm1_results(scores, cmp, top_n, on):
     sel = scores.head(top_n)
     with st.container(border=True):
-        st.markdown(f"**เสนอคัดเลือก {top_n} อันดับแรก**  " + "  ".join(
+        st.markdown(("**เสนอคัดเลือกทุกหน่วย**  " if top_n >= len(scores) else f"**เสนอคัดเลือก {top_n} อันดับแรก**  ") + "  ".join(
             _badge(f"{int(r.rank)}. {r.agency} · {r.total:.2f}") for r in sel.itertuples()))
         if on and cmp is not None:
             old_sel = set(cmp.loc[cmp["rank_std"] <= top_n, "agency"])
@@ -627,7 +639,7 @@ def _pm1_results(scores, cmp, top_n, on):
     st.plotly_chart(fig, width="stretch")
     if on:
         st.caption("แท่ง = คะแนนตามเกณฑ์ใหม่ · ขีดแดง = คะแนนตามเกณฑ์เดิม · สีเข้ม = เสนอคัดเลือก")
-        summ = ss.store.get("pm1_summary") or draft_pm1_summary(scores, top_n, size_note=True)
+        summ = stored_summary("pm1", top_n) or draft_pm1_summary(scores, top_n, size_note=True)
         st.download_button("ดาวน์โหลด ปม.1 สองเกณฑ์ไว้ดูคู่กัน (Excel)",
                            build_workbook(cfg, scores, summ, None, "", None, cfg["pm1"]["weights"]),
                            f"ปม1_เทียบเกณฑ์เดิม-ใหม่_{cfg['org']['fiscal_year']}.xlsx",
@@ -722,10 +734,10 @@ def _pm1_detail(scores, cmp, auto, contracts, weights, sa):
 
 def _pm1_summary(scores, top_n, on):
     draft = draft_pm1_summary(scores, top_n, size_note=on)
-    text = st.text_area("ข้อความสรุปความเห็น (แก้ไขได้ บันทึกอัตโนมัติ)", ss.store.get("pm1_summary") or draft, height=150)
-    if text != (ss.store.get("pm1_summary") or draft):
-        ss.store["pm1_summary"] = text
-        save_store()
+    cur = stored_summary("pm1", top_n) or draft
+    text = st.text_area("ข้อความสรุปความเห็น (แก้ไขได้ บันทึกอัตโนมัติ)", cur, height=150, key=f"pm1_summ_{top_n}")
+    if text != cur:
+        keep_summary("pm1", text, top_n)
     if st.button("ใช้ร่างที่ระบบสร้างใหม่", key="redraft1"):
         ss.store["pm1_summary"] = ""
         save_store()
@@ -784,7 +796,7 @@ def page_pm1():
             m4.metric("คะแนนเพิ่มจากเกณฑ์ใหม่", f"{int((cmp['total'] > cmp['total_std']).sum())} หน่วย")
         else:
             m3.metric("คะแนนสูงสุด", f"{scores['total'].max():.2f}")
-            m4.metric("เสนอคัดเลือก", f"{top_n} หน่วย")
+            m4.metric("เสนอคัดเลือก", f"{min(top_n, len(scores))} หน่วย")
     with t2:
         _pm1_results(scores, cmp, top_n, on)
     with t3:
@@ -873,10 +885,10 @@ def page_pm2():
 
     st.subheader("สรุปความเห็น")
     draft = draft_pm2_summary(scores, top_n)
-    text = st.text_area("แก้ไขข้อความได้ (บันทึกอัตโนมัติ)", ss.store.get("pm2_summary") or draft, height=110)
-    if text != (ss.store.get("pm2_summary") or draft):
-        ss.store["pm2_summary"] = text
-        save_store()
+    cur = stored_summary("pm2", top_n) or draft
+    text = st.text_area("แก้ไขข้อความได้ (บันทึกอัตโนมัติ)", cur, height=110, key=f"pm2_summ_{top_n}")
+    if text != cur:
+        keep_summary("pm2", text, top_n)
     if st.button("ใช้ร่างสรุปที่ระบบสร้างใหม่", key="redraft2"):
         ss.store["pm2_summary"] = ""
         save_store()
@@ -904,10 +916,25 @@ def page_export():
         st.info("กรุณานำเข้าข้อมูลที่หน้า “1. นำเข้าข้อมูล” ก่อน")
         return
     pm1 = pm1_current_scores()
-    pm2 = pm2_current_scores()
-    s1 = ss.store.get("pm1_summary") or draft_pm1_summary(pm1, cfg["pm1"]["select_top_n"],
+    n2 = cfg["pm2"]["select_top_n"]
+    scope = st.radio("สัญญาในชีต ปม.2", ["ทุกหน่วยและทุกสัญญา", "เฉพาะที่เลือกในหน้า 3"], horizontal=True,
+                     key="export_pm2_scope",
+                     help="ทุกหน่วยและทุกสัญญา = ประเมินทุกสัญญาในชุดข้อมูล เรียงตามลำดับความเสี่ยง "
+                          "ตั้งแต่อันดับ 1 จนครบจำนวนสัญญาที่กำหนดในหน้า 5 · ค่าที่กรอกเองในหน้า 3 ยังถูกนำมาใช้")
+    if scope.startswith("ทุก"):
+        _, lv2 = pm2_levels(c, c)
+        pm2 = pm2_scores(lv2, cfg["pm2"]["values"]) if not lv2.empty else None
+    else:
+        pm2 = pm2_current_scores()
+    if pm2 is not None:
+        n_all = len(pm2)
+        pm2 = pm2.head(n2).reset_index(drop=True)
+        st.caption(f"ชีต ปม.2: {len(pm2):,} จาก {n_all:,} สัญญา · "
+                   + ("ทุกสัญญา" if len(pm2) == n_all else f"ตัดที่ {n2:,} สัญญาแรกตามที่กำหนดในหน้า 5")
+                   + " · เรียงตามคะแนนรวม (เท่ากันเรียงวงเงินมากก่อน)")
+    s1 = stored_summary("pm1", cfg["pm1"]["select_top_n"]) or draft_pm1_summary(pm1, cfg["pm1"]["select_top_n"],
                                                           size_note=cfg["pm1"]["size_adjust"]["enabled"])
-    s2 = ss.store.get("pm2_summary") or (draft_pm2_summary(pm2, cfg["pm2"]["select_top_n"]) if pm2 is not None else "")
+    s2 = stored_summary("pm2", cfg["pm2"]["select_top_n"]) or (draft_pm2_summary(pm2, cfg["pm2"]["select_top_n"]) if pm2 is not None else "")
     st.markdown(f"ไฟล์จะประกอบด้วยชีต **ปม.1** ({len(pm1)} หน่วยงาน), "
                 f"**ปม.2** ({0 if pm2 is None else len(pm2)} สัญญา), **เกณฑ์** และ **ข้อมูลประกอบ** "
                 "— ในไฟล์มีสูตรคำนวณ แก้ระดับความเสี่ยงใน Excel แล้วผลรวมจะคำนวณใหม่เอง")
@@ -1467,6 +1494,20 @@ def _settings_size_adjust(p1):
 
 
 
+ALL_N = 99999  # ค่าที่ใช้แทน "ทั้งหมด"
+
+
+def _select_n(col, label, all_label, value, key):
+    """ช่องจำนวนที่เสนอคัดเลือก + ติ๊ก 'ทั้งหมด'"""
+    value = int(value)
+    with col:
+        if st.checkbox(f"เลือก{all_label}", value >= ALL_N):
+            st.number_input(label, value=0, disabled=True,
+                            help=f"ติ๊ก “เลือก{all_label}” อยู่ — เอาติ๊กออกเพื่อกำหนดจำนวนเอง")
+            return ALL_N
+        return int(st.number_input(label, 1, ALL_N - 1, value if value < ALL_N else 10))
+
+
 def page_settings():
     st.header("5. ตั้งค่าเกณฑ์การประเมิน")
     st.caption("แนวทางอนุญาตให้ปรับเกณฑ์ได้ตามความเหมาะสม โดยเสนอผู้อำนวยการสำนักให้ความเห็นชอบ")
@@ -1496,7 +1537,7 @@ def page_settings():
     p1["specific_threshold"] = c1.number_input("เฉพาะเจาะจงนับเมื่อวงเงินเกิน (บาท)", 0, None,
                                                int(p1["specific_threshold"]), 100000)
     p1["dup_high_over"] = c2.number_input("คู่สัญญาซ้ำ: ระดับสูงเมื่อเกิน (สัญญา)", 2, 100, int(p1["dup_high_over"]))
-    p1["select_top_n"] = c3.number_input("จำนวนหน่วยรับตรวจที่เสนอคัดเลือก", 1, 50, int(p1["select_top_n"]))
+    p1["select_top_n"] = _select_n(c3, "จำนวนหน่วยรับตรวจที่เสนอคัดเลือก", "ทุกหน่วย", p1["select_top_n"], "s_pm1_n")
 
     _settings_size_adjust(p1)
 
@@ -1517,17 +1558,20 @@ def page_settings():
         p2["amount_high_over"] = c2.number_input("สูง: มากกว่า (บาท)", 0, None, int(p2["amount_high_over"]), 100000)
     c1, c2 = st.columns(2)
     p2["dup_high_over"] = c1.number_input("คู่สัญญาซ้ำ: ระดับสูงเมื่อเกิน (สัญญา) ", 2, 100, int(p2["dup_high_over"]))
-    p2["select_top_n"] = c2.number_input("จำนวนสัญญาที่เสนอคัดเลือก", 1, 100, int(p2["select_top_n"]))
+    p2["select_top_n"] = _select_n(c2, "จำนวนสัญญาที่เสนอคัดเลือก (และจำนวนแถวในชีต ปม.2)", "ทุกสัญญา",
+                                   p2["select_top_n"], "s_pm2_n")
 
     errs = validate_pm2_values(p2["values"])
     for e in errs:
         st.error(e)
-    c1, c2 = st.columns([1, 4])
-    if c1.button("บันทึกเกณฑ์", type="primary", disabled=bool(errs)):
+    # บันทึกอัตโนมัติทันทีที่แก้ค่า (ไม่ต้องกดปุ่ม) — เดิมถ้าลืมกดบันทึก ค่าจะไม่ถูกใช้ตอนส่งออก
+    if not errs and new != cfg:
         ss.cfg = new
         save_config(new)
-        st.success("บันทึกเกณฑ์แล้ว ผลการประเมินทุกหน้าจะคำนวณใหม่")
-    if c2.button("คืนค่าเกณฑ์ตามแนวทาง"):
+        st.toast("บันทึกเกณฑ์แล้ว")
+        st.rerun()
+    st.caption("✓ เกณฑ์ทุกค่าบันทึกอัตโนมัติทันทีที่แก้ไข และใช้กับทุกหน้า รวมถึงไฟล์ที่ส่งออก")
+    if st.button("คืนค่าเกณฑ์ตามแนวทาง"):
         ss.cfg = copy.deepcopy(DEFAULT_CONFIG) | {"org": cfg["org"], "topics": cfg["topics"]}
         save_config(ss.cfg)
         st.rerun()

@@ -230,8 +230,11 @@ def _sheet_pm2(wb, pm2: pd.DataFrame, cfg, summary, top_n):
         ws.cell(row, cs + 1, f"={L(cs)}{row}/{len(PM2_KEYS)}")
         avg = f"{L(cs + 1)}{row}"
         ws.cell(row, cs + 2, f'=IF({avg}>0.7,"สูง",IF({avg}>0.3,"กลาง","ต่ำ"))')
-        ws.cell(row, cs + 3, dense_rank(f"{L(cs)}{row}", f"${L(cs)}${first}:${L(cs)}${lastrow}"))
-        is_top = int(r["rank"]) <= top_n
+        # อันดับแบบไม่ข้าม: คอลัมน์ช่วย (ซ่อน) = 1 ที่คะแนนปรากฏครั้งแรก แล้วนับคะแนนที่สูงกว่า — เร็วแม้มีหลายพันแถว
+        tot, rng, hcol = f"{L(cs)}{row}", f"${L(cs)}${first}:${L(cs)}${lastrow}", L(cs + 4)
+        ws.cell(row, cs + 4, f"=IF(COUNTIF(${L(cs)}${first}:{tot},{tot})=1,1,0)")
+        ws.cell(row, cs + 3, f'=SUMIFS(${hcol}${first}:${hcol}${lastrow},{rng},">"&{tot})+1')
+        is_top = n > top_n and int(r["rank"]) <= top_n
         for c in range(1, last + 1):
             cell = ws.cell(row, c)
             cell.border = BOX
@@ -244,6 +247,7 @@ def _sheet_pm2(wb, pm2: pd.DataFrame, cfg, summary, top_n):
                 cell.number_format = "0.00"
         ws.row_dimensions[row].height = 100
 
+    ws.column_dimensions[L(cs + 4)].hidden = True
     ws.column_dimensions["A"].width = 6
     ws.column_dimensions["B"].width = 45
     for c in range(3, last + 1):
