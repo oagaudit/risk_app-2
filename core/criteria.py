@@ -29,6 +29,19 @@ DEFAULT_CONFIG = {
         "dup_high_over": 5,  # ซ้ำมากกว่า 5 สัญญา = ระดับสูง
         "specific_threshold": 500_000,
         "select_top_n": 2,
+        # เกณฑ์ข้อ 1-2 แยกตามขนาดหน่วยรับตรวจ (กลุ่มใหญ่ใช้เกณฑ์เดิมตามแนวทาง)
+        "size_adjust": {
+            "enabled": False,
+            "basis": "count",                       # "count" = จำนวนสัญญาในปี, "amount" = วงเงินรวม
+            "no_decrease": True,                    # ระดับที่ได้ต้องไม่ต่ำกว่าเกณฑ์เดิม (ปรับขึ้นได้อย่างเดียว)
+            "f1_stat": "median",                    # ข้อ 1 ในเกณฑ์แยกขนาด: "median" ค่ากลาง | "mode" ช่วงที่พบบ่อยสุด
+            "count_cuts": [50, 150],                # เล็ก ≤ 50 · กลาง 51–150 · ใหญ่ > 150 สัญญา
+            "amount_cuts": [100_000_000, 1_000_000_000],  # เล็ก ≤ 100 ลบ. · กลาง ≤ 1,000 ลบ. · ใหญ่ > 1,000 ลบ.
+            "f1": {"เล็ก": [2_000_000, 3_000_000, 5_000_000, 10_000_000],
+                   "กลาง": [3_000_000, 5_000_000, 10_000_000, 50_000_000]},
+            "f2": {"เล็ก": [10, 20, 30, 40],
+                   "กลาง": [70, 90, 110, 130]},
+        },
     },
     "pm2": {
         # ค่าความเสี่ยงของแต่ละระดับ (สูง > 0.70, กลาง 0.31-0.70, ต่ำ <= 0.30)
@@ -156,6 +169,50 @@ def validate_pm2_values(values: dict) -> list:
     if not values["ต่ำ"] <= 0.30:
         errs.append("ค่าความเสี่ยงระดับต่ำต้องไม่เกิน 0.30")
     return errs
+
+
+# ---------------------------------------------------------------- กลุ่มขนาดหน่วยรับตรวจ (ปม.1 ข้อ 1-2)
+TIERS = ["เล็ก", "กลาง", "ใหญ่"]
+
+
+def size_tier(n_contracts: int, total_amount: float, sa: dict) -> str:
+    v, cuts = (n_contracts, sa["count_cuts"]) if sa.get("basis", "count") == "count" else (total_amount, sa["amount_cuts"])
+    return TIERS[sum(v > c for c in cuts)]
+
+
+def tier_bounds(p1: dict, factor: str, tier: str) -> list:
+    """ขอบเขตระดับ 1-5 ของข้อ 1 (f1) หรือข้อ 2 (f2) สำหรับกลุ่มนั้น; กลุ่มใหญ่หรือปิดใช้ = เกณฑ์เดิม"""
+    sa = p1.get("size_adjust", {})
+    if sa.get("enabled") and tier in sa.get(factor, {}):
+        return sa[factor][tier]
+    return p1[f"{factor}_bounds"]
+
+
+def bracket_labels(bounds, unit: str, scale: float = 1.0, first_low: float = 1) -> list:
+    """ข้อความช่วงของระดับ 1-5 เช่น ['1–2 ล้านบาท', ...]"""
+    f = (lambda x: f"{x / scale:,.0f}") if scale != 1 else (lambda x: f"{x:,.0f}")
+    lo = [first_low] + [b + (0 if scale != 1 else 1) for b in bounds]
+    out = [f"{f(lo[i]) if scale == 1 else f'{lo[i] / scale:,.0f}'}–{f(b)} {unit}" for i, b in enumerate(bounds)]
+    out.append(f"มากกว่า {f(bounds[-1])} {unit}")
+    return out
+
+
+def tier_description(sa: dict) -> str:
+    if sa.get("basis", "count") == "count":
+        a, b = sa["count_cuts"]
+        return f"กลุ่มเล็ก ≤ {a:,} สัญญา · กลาง {a + 1:,}–{b:,} · ใหญ่ > {b:,} (ใช้เกณฑ์เดิม)"
+    a, b = [x / 1e6 for x in sa["amount_cuts"]]
+    return f"กลุ่มเล็ก ≤ {a:,.0f} ล้านบาท · กลาง ≤ {b:,.0f} · ใหญ่ > {b:,.0f} (ใช้เกณฑ์เดิม)"
+
+
+def tier_table(p1: dict, factor: str):
+    """ตารางระดับ 1-5 × กลุ่ม สำหรับข้อ 1 (f1) หรือข้อ 2 (f2)"""
+    import pandas as pd
+    sa = p1["size_adjust"]
+    unit, scale, low = ("ล้านบาท", 1e6, 1e6) if factor == "f1" else ("สัญญา", 1, 1)
+    cols = {"เล็ก": sa[factor]["เล็ก"], "กลาง": sa[factor]["กลาง"], "ใหญ่ (เดิม)": p1[f"{factor}_bounds"]}
+    return pd.DataFrame({"ระดับ": [1, 2, 3, 4, 5],
+                         **{k: bracket_labels(v, unit, scale, low) for k, v in cols.items()}})
 
 
 def level_from_value(v: float) -> str:

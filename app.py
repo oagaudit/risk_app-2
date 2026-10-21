@@ -12,17 +12,19 @@ from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 from core import data_io as dio
-from core.criteria import (AMOUNT_PRESETS, DEFAULT_CONFIG, LEVELS_3, PM1_FACTORS, PM1_KEYS, PM2_FACTORS,
-                           PM2_KEYS, ensure_topics, load_config, save_config, validate_pm2_values)
+from core.criteria import (bracket_labels, AMOUNT_PRESETS, DEFAULT_CONFIG, LEVELS_3, PM1_FACTORS, PM1_KEYS, PM2_FACTORS,
+                           PM2_KEYS, ensure_topics, load_config, save_config, size_tier, tier_description, tier_table,
+                           validate_pm2_values)
 from core.export import build_workbook
 from core import search as srch
 from core import tagging as tg
 from core.sample_data import sample_excel_bytes
 from core.scoring import (compute_pm1_auto, compute_pm2_auto, draft_pm1_summary, draft_pm2_summary,
-                          pm1_scores, pm2_scores)
+                          pm1_compare, pm1_scores, pm2_scores)
 
 st.set_page_config(page_title="ประเมินความเสี่ยง ปม.1 / ปม.2", page_icon="📋", layout="wide")
 st.markdown(
@@ -169,7 +171,7 @@ def pm1_levels(contracts):
             if k in PM1_KEYS:
                 levels.at[i, k] = int(v)
             elif k == "note":
-                levels.at[i, "note"] = v
+                levels.at[i, k] = v
     return auto, levels
 
 
@@ -496,96 +498,299 @@ def page_import():
 
 
 # ====================================================================== หน้า 2
-def page_pm1():
-    st.header("2. แบบ ปม.1 — ประเมินความเสี่ยงเพื่อคัดเลือกหน่วยรับตรวจ")
-    c = get_contracts()
-    if c is None or c.empty:
-        st.info("กรุณานำเข้าข้อมูลที่หน้า “1. นำเข้าข้อมูล” ก่อน")
-        return
-    p = cfg["pm1"]
-    auto, levels = pm1_levels(c)
+# ---------------------------------------------------------------- ปม.1 ส่วนประกอบหน้าจอ
+# คำย่อของระดับข้อ 3 และ 5 (ให้พอดีช่องในตาราง)
+SHORT_LEVELS = {
+    "f3": {1: "ไม่มีข้อบกพร่อง", 2: "บกพร่อง ไม่เสียหาย", 3: "ไม่ได้เข้าตรวจ", 4: "บกพร่อง + เสียหาย", 5: "บกพร่อง + ทุจริต"},
+    "f5": {1: "ไม่มีร้องเรียน/ข่าว", 3: "ร้องเรียน หรือ ข่าว", 5: "ร้องเรียน และ ข่าว"},
+}
+F_SHORT = {"f1": "ข้อ 1 วงเงิน", "f2": "ข้อ 2 จำนวนสัญญา", "f3": "ข้อ 3 ผลตรวจปีก่อน", "f4": "ข้อ 4 แหล่งเงิน",
+           "f5": "ข้อ 5 ร้องเรียน/ข่าว", "f6": "ข้อ 6 วิธีจัดหา", "f7": "ข้อ 7 คู่สัญญาซ้ำ"}
+SELECT_COLOR, OTHER_COLOR = "#1F4E79", "#B9C6D3"
 
-    with st.expander("เกณฑ์ ปม.1 และน้ำหนัก"):
-        for f, w in zip(PM1_FACTORS, p["weights"]):
-            st.markdown(f"**{f['title']}** — น้ำหนัก {w} · {'คำนวณอัตโนมัติจากข้อมูล' if f['auto'] else 'ผู้ประเมินกรอกเอง'}")
-            st.caption(" | ".join(f"{k} = {v}" for k, v in f["options"].items()))
 
-    st.markdown("**ระดับความเสี่ยงรายปัจจัย** — ข้อ 3 และ 5 ต้องกรอกเอง ส่วนข้ออื่นคำนวณให้แล้วแต่ปรับแก้ได้ "
-                "(ระบบบันทึกให้อัตโนมัติ)")
-    colcfg = {"agency": st.column_config.TextColumn("หน่วยรับตรวจ", width="large"),
-              "note": st.column_config.TextColumn("หมายเหตุ/เหตุผลการปรับ", width="medium")}
+def _sel_col(label, options, labels, **kw):
+    """คอลัมน์ตัวเลือกที่แสดงความหมายของระดับ (ถ้า Streamlit รองรับ)"""
+    try:
+        return st.column_config.SelectboxColumn(label, options=options, format_func=lambda v: labels.get(v, str(v)), **kw)
+    except TypeError:
+        return st.column_config.SelectboxColumn(label, options=options, **kw)
+
+
+def _badge(text, color="blue"):
+    return f":{color}-badge[{text}]" if hasattr(st, "badge") else f"**{text}**"
+
+
+def _size_rule_popover(p):
+    sa = p["size_adjust"]
+    with st.popover("ที่มาของเกณฑ์ใหม่", icon=":material/info:", width="stretch"):
+        st.markdown("**ทำไมต้องปรับ** เกณฑ์เดิมข้อ 1–2 วัดปริมาณสัญญา หน่วยใหญ่จึงได้ระดับสูงเสมอ "
+                    "เกณฑ์ใหม่ให้หน่วยเล็กและกลางเทียบกับหน่วยที่มีขนาดใกล้เคียงกัน")
+        st.markdown("**อ้างอิง** หมายเหตุท้ายเกณฑ์ ปม.1 ให้ปรับเกณฑ์ได้ตามความเหมาะสม "
+                    "โดยเสนอผู้อำนวยการสำนักให้ความเห็นชอบ น้ำหนักและข้อ 3–7 คงเดิม")
+        st.markdown(f"**แบ่งกลุ่ม** {tier_description(sa)}")
+        for key, title in [("f1", "ข้อ 1 วงเงินสัญญา"), ("f2", "ข้อ 2 จำนวนสัญญาใน 1 ปี")]:
+            st.markdown(f"**{title}**")
+            st.dataframe(tier_table(p, key), hide_index=True, width="stretch",
+                         column_config={"ระดับ": st.column_config.NumberColumn(width="small")})
+        rules = ["กลุ่มใหญ่ใช้เกณฑ์เดิมตามแนวทาง"]
+        if sa.get("no_decrease", True):
+            rules.append("ระดับที่ได้ไม่ต่ำกว่าเกณฑ์เดิม (ปรับขึ้นได้อย่างเดียว)")
+        if sa.get("f1_stat", "median") == "median":
+            rules.append("ข้อ 1 ของกลุ่มเล็ก/กลางอ่านจากวงเงินสัญญาตัวกลาง (ค่ามัธยฐาน) เพราะไม่แกว่งตามการแบ่งช่วง")
+        st.markdown("\n".join(f"- {x}" for x in rules))
+        st.caption("แก้เส้นแบ่งกลุ่มและช่วงตัวเลขได้ที่หน้า 5. ตั้งค่าเกณฑ์")
+
+
+def _criteria_popover(p):
+    with st.popover("เกณฑ์ ปม.1 ทั้ง 7 ข้อ", icon=":material/rule:", width="stretch"):
+        rows = [{"ปัจจัย": f["title"], "น้ำหนัก": w, "ได้จาก": "ข้อมูลสัญญา" if f["auto"] else "ผู้ประเมินกรอก",
+                 "ระดับ": " · ".join(f"{k} = {v}" for k, v in f["options"].items())}
+                for f, w in zip(PM1_FACTORS, p["weights"])]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                     column_config={"ปัจจัย": st.column_config.TextColumn(width="medium"),
+                                    "ระดับ": st.column_config.TextColumn(width="large")})
+        st.caption("ผลการประเมิน = ระดับความเสี่ยง × น้ำหนัก แล้วรวม 7 ข้อ (คะแนนเต็ม 5)")
+
+
+def _pm1_editor(levels, auto, sa):
+    """ตารางระดับความเสี่ยงข้อ 1-7 (แก้ไขได้ทุกข้อ บันทึกอัตโนมัติ)"""
+    basis_count = sa.get("basis", "count") == "count"
+    colcfg = {
+        "agency": st.column_config.TextColumn("หน่วยรับตรวจ", width="medium", pinned=True),
+        "n_contracts": st.column_config.NumberColumn("สัญญา", width="small", format="%d",
+                                                     help="จำนวนสัญญาในปีที่นำเข้า ใช้คิดข้อ 2"
+                                                          + (" และใช้แบ่งกลุ่มขนาด" if basis_count else "")),
+        "amount_m": st.column_config.NumberColumn("วงเงินรวม (ลบ.)", width="small", format="%,.1f",
+                                                  help="วงเงินรวมของสัญญาในปี"
+                                                       + ("" if basis_count else " ใช้แบ่งกลุ่มขนาด")),
+        "tier": st.column_config.TextColumn("กลุ่ม", width="small", help=tier_description(sa)),
+        "note": st.column_config.TextColumn("หมายเหตุ", width="medium"),
+    }
     for f in PM1_FACTORS:
-        colcfg[f["key"]] = st.column_config.SelectboxColumn(
-            f["short"] + ("" if f["auto"] else " ✎"), options=list(f["options"]), required=True,
-            help=f["title"] + "\n\n" + "\n".join(f"{k} = {v}" for k, v in f["options"].items()))
-    view = levels[["agency"] + PM1_KEYS + ["note"]]
-    edited = st.data_editor(view, hide_index=True, width="stretch", column_config=colcfg,
-                            disabled=["agency"], key=f"pm1_{ss.data_sig}_{ss.fy_filter}")
+        full = {k: f"{k} = {v}" for k, v in f["options"].items()}
+        short = {k: f"{k} · {v}" for k, v in SHORT_LEVELS.get(f["key"], {}).items()}
+        head = F_SHORT[f["key"]] if f["key"] in SHORT_LEVELS else f["key"].replace("f", "ข้อ ")
+        colcfg[f["key"]] = _sel_col(head, list(f["options"]), short, required=True,
+                                   width="medium" if f["key"] in SHORT_LEVELS else "small",
+                                   help=f["title"] + "\n\n" + "\n".join(full.values()))
+    view = levels.assign(amount_m=levels["total_amount"] / 1e6)
+    info = ["n_contracts"] + ([] if basis_count else ["amount_m"]) + (["tier"] if sa["enabled"] else [])
+    order = ["agency"] + info + PM1_KEYS + ["note"]
+    edited = st.data_editor(view[order], hide_index=True, width="stretch", column_config=colcfg, column_order=order,
+                            disabled=["agency", "n_contracts", "amount_m", "tier"],
+                            key=f"pm1_{ss.data_sig}_{ss.fy_filter}")
     save_overrides("pm1", edited, auto, PM1_KEYS, {"f3", "f5"}, "agency", cast=int)
-
-    c1, c2 = st.columns([1, 4])
-    if c1.button("คืนค่าอัตโนมัติ"):
+    c1, c2 = st.columns([1, 3], vertical_alignment="center")
+    if c1.button("คืนค่าที่คำนวณจากข้อมูล"):
         for ag in levels["agency"]:
             d = ss.store["pm1"].get(ag, {})
             for k in ["f1", "f2", "f4", "f6", "f7"]:
                 d.pop(k, None)
         save_store()
-        ss.pop(f"pm1_{ss.data_sig}_{ss.fy_filter}", None)
+        for k in list(ss.keys()):
+            if str(k).startswith(f"pm1_{ss.data_sig}"):
+                ss.pop(k, None)
         st.rerun()
-    c2.caption("✎ = ผู้ประเมินกรอกเอง · ปุ่ม “คืนค่าอัตโนมัติ” จะลบเฉพาะค่าที่ปรับแก้ในข้อ 1, 2, 4, 6, 7")
+    c2.caption("แก้ระดับได้ทุกช่อง ระบบบันทึกให้อัตโนมัติ · ปุ่มนี้ล้างเฉพาะค่าที่แก้ในข้อ 1, 2, 4, 6, 7")
+    return edited.drop(columns=[c for c in ("n_contracts", "amount_m") if c in edited])
 
-    merged = edited.merge(auto[["agency", "order", "n_contracts", "total_amount", "f1_desc", "fund_desc",
-                                "method_desc", "top_vendor", "top_vendor_count", "auto_note"]], on="agency")
-    scores = pm1_scores(merged, p["weights"])
-    if abs(sum(p["weights"]) - 1) > 1e-6:
-        st.warning(f"ผลรวมน้ำหนักปัจจุบัน = {sum(p['weights']):.2f} (ตามแบบควรเท่ากับ 1.00)")
 
-    st.subheader("ผลการประเมินและลำดับความเสี่ยง")
-    top_n = p["select_top_n"]
-    res = scores[["rank", "agency"] + [f"{k}_w" for k in PM1_KEYS] + ["total"]].rename(
-        columns={"rank": "ลำดับ", "agency": "หน่วยรับตรวจ", "total": "รวมผลการประเมิน",
-                 **{f"{k}_w": f["short"] for k, f in zip(PM1_KEYS, PM1_FACTORS)}})
-    c1, c2 = st.columns([3, 2])
-    c1.dataframe(highlight_top(res, "ลำดับ", top_n).format(precision=2), hide_index=True, width="stretch")
-    chart = scores.assign(**{"ชื่อ": scores["agency"].str.slice(0, 35),
-                             "สถานะ": ["คัดเลือก" if r <= top_n else "ไม่คัดเลือก" for r in scores["rank"]]})
-    fig = px.bar(chart.iloc[::-1], x="total", y="ชื่อ", orientation="h", color="สถานะ",
-                 color_discrete_map={"คัดเลือก": "#C0504D", "ไม่คัดเลือก": "#8EA9C1"},
-                 labels={"total": "คะแนนรวม", "ชื่อ": ""}, height=max(320, 28 * len(chart)))
-    fig.update_layout(margin=dict(l=0, r=10, t=10, b=0), legend_title_text="", xaxis_range=[0, 5])
-    c2.plotly_chart(fig, width="stretch")
-    st.caption(f"แถวที่ไฮไลต์ = {top_n} อันดับแรกที่เสนอคัดเลือก (ปรับจำนวนได้ที่หน้าตั้งค่าเกณฑ์)")
+def _pm1_results(scores, cmp, top_n, on):
+    sel = scores.head(top_n)
+    with st.container(border=True):
+        st.markdown(f"**เสนอคัดเลือก {top_n} อันดับแรก**  " + "  ".join(
+            _badge(f"{int(r.rank)}. {r.agency} · {r.total:.2f}") for r in sel.itertuples()))
+        if on and cmp is not None:
+            old_sel = set(cmp.loc[cmp["rank_std"] <= top_n, "agency"])
+            new_sel = set(cmp.loc[cmp["rank"] <= top_n, "agency"])
+            if new_sel != old_sel:
+                st.caption("เกณฑ์ใหม่ทำให้เข้ามา: " + ", ".join(sorted(new_sel - old_sel))
+                           + " · แทนที่: " + ", ".join(sorted(old_sel - new_sel)))
+            else:
+                st.caption("หน่วยที่เสนอคัดเลือกเหมือนเกณฑ์เดิม")
 
-    st.subheader("รายละเอียดที่มาของคะแนน")
-    ag = st.selectbox("เลือกหน่วยรับตรวจ", list(scores["agency"]))
+    d = scores.iloc[::-1]
+    names = d["agency"].str.slice(0, 40)
+    colors = [SELECT_COLOR if rk <= top_n else OTHER_COLOR for rk in d["rank"]]
+    fig = go.Figure(go.Bar(x=d["total"], y=names, orientation="h", marker_color=colors, name="คะแนน",
+                           text=d["total"].map(lambda v: f"{v:.2f}"), textposition="outside", cliponaxis=False,
+                           hovertemplate="%{y}<br>คะแนน %{x:.2f}<extra></extra>"))
+    if on and cmp is not None:
+        old = d["agency"].map(cmp.set_index("agency")["total_std"])
+        fig.add_trace(go.Scatter(x=old, y=names, mode="markers", name="คะแนนตามเกณฑ์เดิม",
+                                 marker=dict(symbol="line-ns", size=14, line=dict(width=2.5, color="#C0504D")),
+                                 hovertemplate="%{y}<br>เกณฑ์เดิม %{x:.2f}<extra></extra>"))
+    fig.update_layout(height=max(300, 30 * len(d) + 60), margin=dict(l=0, r=40, t=10, b=0), showlegend=on,
+                      legend=dict(orientation="h", y=1.04, x=0), xaxis=dict(range=[0, 5], title="คะแนนรวม (เต็ม 5)"),
+                      bargap=0.35)
+    st.plotly_chart(fig, width="stretch")
+    if on:
+        st.caption("แท่ง = คะแนนตามเกณฑ์ใหม่ · ขีดแดง = คะแนนตามเกณฑ์เดิม · สีเข้ม = เสนอคัดเลือก")
+        summ = ss.store.get("pm1_summary") or draft_pm1_summary(scores, top_n, size_note=True)
+        st.download_button("ดาวน์โหลด ปม.1 สองเกณฑ์ไว้ดูคู่กัน (Excel)",
+                           build_workbook(cfg, scores, summ, None, "", None, cfg["pm1"]["weights"]),
+                           f"ปม1_เทียบเกณฑ์เดิม-ใหม่_{cfg['org']['fiscal_year']}.xlsx",
+                           help="ชีต “ปม.1 เกณฑ์ปรับใหม่” · “ปม.1 เกณฑ์เดิม” · “เปรียบเทียบเกณฑ์ข้อ1-2” · “เกณฑ์”")
+
+    tbl = pd.DataFrame({"อันดับ": scores["rank"], "หน่วยรับตรวจ": scores["agency"],
+                        "จำนวนสัญญา": scores["n_contracts"], "คะแนน": scores["total"]})
+    if on and cmp is not None:
+        c = cmp.set_index("agency")
+        tbl.insert(3, "กลุ่ม", scores["agency"].map(c["tier"]))
+        tbl["เกณฑ์เดิม"] = scores["agency"].map(c["total_std"])
+        tbl["อันดับเดิม"] = scores["agency"].map(c["rank_std"])
+        tbl["เปลี่ยน"] = [("▲ " + str(x)) if x > 0 else (("▼ " + str(-x)) if x < 0 else "–")
+                          for x in scores["agency"].map(c["rank_change"])]
+    with st.expander("ตารางลำดับความเสี่ยง", expanded=not on):
+        st.dataframe(highlight_top(tbl, "อันดับ", top_n).format(precision=2, subset=[c for c in ("คะแนน", "เกณฑ์เดิม") if c in tbl]),
+                     hide_index=True, width="stretch",
+                     column_config={"หน่วยรับตรวจ": st.column_config.TextColumn(width="large")})
+
+
+def _factor_source(r, a, sa):
+    """ข้อความ 'ข้อมูลที่ใช้' ของแต่ละปัจจัย"""
+    on_tier = sa["enabled"] and r["tier"] != "ใหญ่"
+    med = f"วงเงินตัวกลาง {r['median_amount'] / 1e6:,.2f} ลบ."
+    if on_tier:
+        stat = med if sa.get("f1_stat", "median") == "median" else "ช่วงที่มีสัญญามากที่สุด"
+        f1 = f"{stat} → ตารางกลุ่ม{r['tier']}: {r['f1_tier_desc']} (ระดับ {r['f1_tier']})"
+        f2 = f"{r['n_contracts']:,} สัญญา → ตารางกลุ่ม{r['tier']}: {r['f2_tier_desc']} (ระดับ {r['f2_tier']})"
+        if r["f1_tier"] < r["f1_std"] and sa.get("no_decrease", True):
+            f1 += " · ต่ำกว่าเกณฑ์เดิม จึงใช้ระดับเดิม"
+        if r["f2_tier"] < r["f2_std"] and sa.get("no_decrease", True):
+            f2 += " · ต่ำกว่าเกณฑ์เดิม จึงใช้ระดับเดิม"
+    else:
+        f1 = f"ช่วงที่มีสัญญามากที่สุด: {r['f1_std_desc']}"
+        f2 = f"{r['n_contracts']:,} สัญญา: {r['f2_std_desc']}"
+    opts = {f["key"]: f["options"] for f in PM1_FACTORS}
+    src = {
+        "f1": f1, "f2": f2,
+        "f3": f"ผู้ประเมินกรอก: {opts['f3'].get(int(r['f3']), '')}",
+        "f4": f"แหล่งเงินที่พบ: {r['fund_desc'] or '-'}",
+        "f5": f"ผู้ประเมินกรอก: {opts['f5'].get(int(r['f5']), '')}",
+        "f6": f"วิธีจัดหาที่พบ: {r['method_desc'] or '-'}",
+        "f7": f"คู่สัญญาที่ซ้ำมากที่สุด {r['top_vendor_count']} สัญญา ({r['top_vendor']})",
+    }
+    for k in ("f1", "f2", "f4", "f6", "f7"):  # ผู้ประเมินปรับค่าที่คำนวณได้
+        if int(r[k]) != int(a[k]):
+            src[k] += f" · ผู้ประเมินปรับจาก {int(a[k])}"
+    return src
+
+
+def _pm1_detail(scores, cmp, auto, contracts, weights, sa):
+    opts = list(scores["agency"])
+    ag = st.selectbox("หน่วยรับตรวจ", opts, format_func=lambda x: f"{opts.index(x) + 1}. {x}")
     r = scores[scores["agency"] == ag].iloc[0]
-    g = c[c["agency"] == ag]
-    m1, m2, m3 = st.columns(3)
-    m1.metric("จำนวนสัญญา", f"{r['n_contracts']:,}")
-    m2.metric("วงเงินรวม (ล้านบาท)", f"{r['total_amount'] / 1e6:,.2f}")
-    m3.metric("คู่สัญญาที่ซ้ำมากที่สุด", f"{r['top_vendor_count']} สัญญา")
-    st.markdown(f"- ช่วงวงเงินที่พบบ่อยที่สุด: **{r['f1_desc']}**\n"
-                f"- แหล่งเงินที่พบ: {r['fund_desc']}\n- วิธีจัดหาที่พบ: {r['method_desc']}\n"
-                f"- คู่สัญญาที่ซ้ำมากที่สุด: {r['top_vendor']}")
+    a = auto.set_index("agency").loc[ag]
+    on = sa["enabled"] and cmp is not None
+    c = cmp.set_index("agency").loc[ag] if on else None
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("คะแนนรวม", f"{r['total']:.2f}",
+              delta=(f"{r['total'] - c['total_std']:+.2f} จากเกณฑ์เดิม" if on and r["total"] != c["total_std"] else None))
+    m2.metric("อันดับ", int(r["rank"]),
+              delta=(f"{int(c['rank_change']):+d} อันดับ" if on and c["rank_change"] else None))
+    m3.metric("กลุ่มขนาด", r["tier"] if sa["enabled"] else "–")
+    m4.metric("สัญญา · วงเงินรวม", f"{r['n_contracts']:,} · {r['total_amount'] / 1e6:,.1f} ลบ.")
+
+    src = _factor_source(r, a, sa)
+    rows = []
+    for f, w in zip(PM1_FACTORS, weights):
+        k = f["key"]
+        old = int(r[f"{k}_std"]) if on and k in ("f1", "f2") else None
+        rows.append({"ปัจจัย": F_SHORT[k].replace(" ✎", ""), "ข้อมูลที่ใช้": src[k],
+                     "ระดับ": int(r[k]), "เดิม": "" if old is None or old == int(r[k]) else str(old),
+                     "น้ำหนัก": w, "คะแนน": round(int(r[k]) * w, 2)})
+    df = pd.DataFrame(rows)
+    if not on:
+        df = df.drop(columns="เดิม")
+    st.dataframe(df, hide_index=True, width="stretch",
+                 column_config={"ข้อมูลที่ใช้": st.column_config.TextColumn(width="large"),
+                                "เดิม": st.column_config.TextColumn("ระดับเดิม", help="ระดับตามเกณฑ์เดิม (แสดงเมื่อต่างจากเกณฑ์ใหม่)"),
+                                "คะแนน": st.column_config.NumberColumn(format="%.2f")})
     if r["auto_note"]:
         st.warning(r["auto_note"])
-    vc = g[g["vendor_key"] != ""].groupby("vendor_key").agg(
-        vendor=("vendor", "first"), n=("vendor", "size"), total=("amount", "sum")
-    ).sort_values("n", ascending=False).head(10)
-    vc = vc.rename(columns={"vendor": "คู่สัญญา", "n": "จำนวนสัญญา", "total": "วงเงินรวม"})
-    st.dataframe(vc, hide_index=True, width="stretch",
-                 column_config={"วงเงินรวม": st.column_config.NumberColumn(format="%,.2f")})
+    g = contracts[contracts["agency"] == ag]
+    with st.expander("คู่สัญญาที่พบบ่อยของหน่วยนี้"):
+        vc = g[g["vendor_key"] != ""].groupby("vendor_key").agg(
+            vendor=("vendor", "first"), n=("vendor", "size"), total=("amount", "sum")
+        ).sort_values("n", ascending=False).head(10)
+        st.dataframe(vc.rename(columns={"vendor": "คู่สัญญา", "n": "จำนวนสัญญา", "total": "วงเงินรวม"}),
+                     hide_index=True, width="stretch",
+                     column_config={"วงเงินรวม": st.column_config.NumberColumn(format="%,.2f")})
 
-    st.subheader("สรุปความเห็น")
-    draft = draft_pm1_summary(scores, top_n)
-    text = st.text_area("แก้ไขข้อความได้ (บันทึกอัตโนมัติ)", ss.store.get("pm1_summary") or draft, height=110)
+
+def _pm1_summary(scores, top_n, on):
+    draft = draft_pm1_summary(scores, top_n, size_note=on)
+    text = st.text_area("ข้อความสรุปความเห็น (แก้ไขได้ บันทึกอัตโนมัติ)", ss.store.get("pm1_summary") or draft, height=150)
     if text != (ss.store.get("pm1_summary") or draft):
         ss.store["pm1_summary"] = text
         save_store()
-    if st.button("ใช้ร่างสรุปที่ระบบสร้างใหม่", key="redraft1"):
+    if st.button("ใช้ร่างที่ระบบสร้างใหม่", key="redraft1"):
         ss.store["pm1_summary"] = ""
         save_store()
         st.rerun()
+    st.caption("ข้อความนี้จะอยู่ในช่องสรุปความเห็นของแบบ ปม.1 ที่ส่งออกจากหน้า 4")
+
+
+def page_pm1():
+    st.header("ปม.1 คัดเลือกหน่วยรับตรวจ")
+    c = get_contracts()
+    if c is None or c.empty:
+        st.info("กรุณานำเข้าข้อมูลที่หน้า “1. นำเข้าข้อมูล” ก่อน")
+        return
+    p = cfg["pm1"]
+    sa = p["size_adjust"]
+    top_n = p["select_top_n"]
+
+    # ---------------- แถบควบคุม
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([3, 2, 2], vertical_alignment="center")
+        on = c1.toggle("**ใช้เกณฑ์ปรับใหม่** (ข้อ 1–2 แยกตามขนาดหน่วยรับตรวจ)", sa["enabled"])
+        c1.caption("กำลังใช้: **เกณฑ์ปรับใหม่** — " + tier_description(sa) if on
+                   else "กำลังใช้: **เกณฑ์เดิมตามแนวทาง** ทุกข้อ")
+        with c2:
+            _size_rule_popover(p)
+        with c3:
+            _criteria_popover(p)
+    if on != sa["enabled"]:
+        sa["enabled"] = on
+        save_config(cfg)
+        st.rerun()
+    if abs(sum(p["weights"]) - 1) > 1e-6:
+        st.warning(f"ผลรวมน้ำหนัก = {sum(p['weights']):.2f} (ตามแบบควรเท่ากับ 1.00) แก้ได้ที่หน้า 5")
+
+    auto, levels = pm1_levels(c)
+    kpi = st.container()
+    t1, t2, t3, t4 = st.tabs(["① ระดับความเสี่ยง ข้อ 1–7", "② ผลและอันดับ", "③ ที่มาของคะแนน", "④ สรุปความเห็น"])
+    with t1:
+        edited = _pm1_editor(levels, auto, sa)
+
+    extra = ["order", "n_contracts", "total_amount", "f1_desc", "f2_desc", "median_amount", "fund_desc", "method_desc",
+             "top_vendor", "top_vendor_count", "auto_note", "f1_std", "f2_std", "f1_tier", "f2_tier",
+             "f1_std_desc", "f1_tier_desc", "f2_std_desc", "f2_tier_desc"]
+    merged = edited.merge(auto[["agency"] + extra + ([] if "tier" in edited else ["tier"])], on="agency")
+    scores = pm1_scores(merged, p["weights"])
+    cmp = pm1_compare(merged, p["weights"]) if on else None
+
+    with kpi:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("หน่วยรับตรวจ", len(scores))
+        m2.metric("สัญญารวม", f"{int(scores['n_contracts'].sum()):,}")
+        if on:
+            tc = scores["tier"].value_counts()
+            m3.metric("กลุ่ม เล็ก / กลาง / ใหญ่", " / ".join(str(int(tc.get(t, 0))) for t in ("เล็ก", "กลาง", "ใหญ่")),
+                      help=tier_description(sa))
+            m4.metric("คะแนนเพิ่มจากเกณฑ์ใหม่", f"{int((cmp['total'] > cmp['total_std']).sum())} หน่วย")
+        else:
+            m3.metric("คะแนนสูงสุด", f"{scores['total'].max():.2f}")
+            m4.metric("เสนอคัดเลือก", f"{top_n} หน่วย")
+    with t2:
+        _pm1_results(scores, cmp, top_n, on)
+    with t3:
+        _pm1_detail(scores, cmp, auto, c, p["weights"], sa)
+    with t4:
+        _pm1_summary(scores, top_n, on)
 
 
 # ====================================================================== หน้า 3
@@ -700,7 +905,8 @@ def page_export():
         return
     pm1 = pm1_current_scores()
     pm2 = pm2_current_scores()
-    s1 = ss.store.get("pm1_summary") or draft_pm1_summary(pm1, cfg["pm1"]["select_top_n"])
+    s1 = ss.store.get("pm1_summary") or draft_pm1_summary(pm1, cfg["pm1"]["select_top_n"],
+                                                          size_note=cfg["pm1"]["size_adjust"]["enabled"])
     s2 = ss.store.get("pm2_summary") or (draft_pm2_summary(pm2, cfg["pm2"]["select_top_n"]) if pm2 is not None else "")
     st.markdown(f"ไฟล์จะประกอบด้วยชีต **ปม.1** ({len(pm1)} หน่วยงาน), "
                 f"**ปม.2** ({0 if pm2 is None else len(pm2)} สัญญา), **เกณฑ์** และ **ข้อมูลประกอบ** "
@@ -904,6 +1110,14 @@ def _tags_assign(c, topics):
     """ติ๊กเลือกสัญญา → เลือกหมวด/พิมพ์หมวดใหม่ → กดปุ่ม (ไม่ต้องมีคำค้น)"""
     st.markdown("**ติ๊กเลือกสัญญา แล้วใส่หมวดที่ด้านล่างตาราง** — ใช้กับสัญญาที่ระบบจับหมวดไม่ได้ หรือจัดหมวดผิด "
                 "หมวดที่กำหนดเองจะใช้แทนหมวดอัตโนมัติเสมอ")
+    pending = srch.standard_pending(topics)
+    if pending:
+        c1, c2 = st.columns([3, 1], vertical_alignment="center")
+        c1.info("แอปมีหมวด/คำค้นมาตรฐานรุ่นใหม่ที่ยังไม่ได้ใช้ (เช่น ไซเบอร์ เครื่องมือแล็บ อะไหล่สายการผลิต เครือข่าย) — "
+                "กดอัปเดตก่อน สัญญาที่ยังไม่มีหมวดจะลดลงมาก แล้วค่อยใส่หมวดเองกับที่เหลือ")
+        if c2.button("อัปเดตหมวดมาตรฐาน", type="primary", width="stretch", key="std_update_assign"):
+            _apply_standard_update(topics)
+    manual = ss.store.setdefault("tags_manual", {})
     manual = ss.store.setdefault("tags_manual", {})
     ss.setdefault("assign_ver", 0)
     ss.setdefault("assign_default", False)
@@ -1067,12 +1281,22 @@ def _tags_rules(topics):
         ss.pop("rules_editor", None)
         ss.tag_flash = "บันทึกกฎคำค้นแล้ว"
         st.rerun()
-    if b2.button("เพิ่มหมวดเริ่มต้นที่ขาดไปกลับมา", help="ไม่ลบหมวดที่สร้างเอง"):
-        for n, v in srch.DEFAULT_TOPICS.items():
-            topics.setdefault(n, v)
-        save_config(cfg)
-        ss.pop("rules_editor", None)
-        st.rerun()
+    if b2.button("อัปเดตหมวดมาตรฐาน", key="std_update_rules",
+                 help="เพิ่มหมวดมาตรฐานที่ยังไม่มี และเติมคำค้นรุ่นใหม่เข้าหมวดเดิม "
+                      "ไม่ลบหมวด คำค้น หรือคำยกเว้นที่ท่านใส่เอง"):
+        _apply_standard_update(topics)
+
+
+def _apply_standard_update(topics):
+    new, added, updated = srch.update_standard(topics)
+    cfg["topics"] = new
+    save_config(cfg)
+    ss.pop("rules_editor", None)
+    msg = f"อัปเดตหมวดมาตรฐานแล้ว: เพิ่มหมวดใหม่ {len(added)} หมวด, เติมคำค้นใน {len(updated)} หมวด"
+    if added:
+        msg += " — หมวดใหม่: " + ", ".join(added)
+    ss.tag_flash = msg + " (หมวด/คำที่ท่านใส่เองยังอยู่ครบ)"
+    st.rerun()
 
 
 def _tags_overview(c):
@@ -1122,6 +1346,127 @@ def _tags_overview(c):
 
 
 # ====================================================================== หน้า 5
+def _parse_bounds(text, scale, as_int=False):
+    vals = [float(x) for x in text.replace("，", ",").split(",") if x.strip()]
+    if len(vals) != 4 or any(b <= a for a, b in zip(vals, vals[1:])):
+        raise ValueError
+    return [int(v * scale) if as_int else v * scale for v in vals]
+
+
+def _f1_method_help(p1):
+    """คำอธิบายวิธีอ่านข้อ 1 พร้อมตัวอย่าง และทดลองกับข้อมูลจริง"""
+    sa = p1["size_adjust"]
+    with st.expander("วิธีคำนวณแต่ละแบบ พร้อมตัวอย่าง"):
+        st.markdown(
+            "**ช่วงวงเงินที่มีจำนวนสัญญามากที่สุด (ฐานนิยม — ตามเกณฑ์เดิม)**  \n"
+            "นำสัญญาทุกฉบับไปจัดลงช่วงวงเงินของตาราง แล้วนับว่าช่วงไหนมีสัญญามากที่สุด ใช้ระดับของช่วงนั้น "
+            "(ถ้าเท่ากันเลือกช่วงที่วงเงินสูงกว่า)\n\n"
+            "**วงเงินสัญญาตัวกลาง (ค่ามัธยฐาน)**  \n"
+            "เรียงวงเงินสัญญาจากน้อยไปมาก แล้วหยิบสัญญาที่อยู่ตรงกลาง (ถ้าจำนวนสัญญาเป็นเลขคู่ ใช้ค่าเฉลี่ยของ 2 ฉบับกลาง) "
+            "ดูว่าวงเงินนั้นอยู่ช่วงไหนของตาราง ใช้ระดับของช่วงนั้น")
+        st.markdown("**ตัวอย่าง** หน่วยกลุ่มเล็กมี 9 สัญญา (ล้านบาท): 1.2, 1.5, 2.4, 2.8, **3.6**, 4.2, 12, 15, 18")
+        ex = pd.DataFrame({
+            "ช่วงวงเงิน (ตารางกลุ่มเล็ก)": ["1–2 ล้านบาท", "2–3 ล้านบาท", "3–5 ล้านบาท", "5–10 ล้านบาท", "มากกว่า 10 ล้านบาท"],
+            "ระดับ": [1, 2, 3, 4, 5],
+            "สัญญาในช่วงนี้": ["1.2, 1.5", "2.4, 2.8", "3.6, 4.2", "–", "12, 15, 18"],
+            "จำนวน": [2, 2, 2, 0, 3],
+        })
+        st.dataframe(ex, hide_index=True, width="stretch")
+        st.markdown(
+            "- **ฐานนิยม:** ช่วง “มากกว่า 10 ล้านบาท” มีสัญญามากที่สุด (3 ฉบับ) → **ระดับ 5** "
+            "ทั้งที่ 6 ใน 9 ฉบับมีวงเงินไม่เกิน 5 ล้านบาท\n"
+            "- **ค่ากลาง:** สัญญาฉบับที่ 5 จาก 9 คือ 3.6 ล้านบาท อยู่ช่วง 3–5 ล้านบาท → **ระดับ 3**\n"
+            "- **เกณฑ์เดิม** (ช่วง 1–5 ล้านบาท = ระดับ 1): 6 ฉบับอยู่ช่วงนี้ → ระดับ 1\n\n"
+            "ช่วงที่แคบลงทำให้สัญญากลุ่มใหญ่ (1–5 ล้านบาท) ถูกแบ่งเป็น 3 ช่วง ฐานนิยมจึงกระโดดไปที่ช่วงสูงสุด "
+            "ค่ากลางไม่ขึ้นกับวิธีแบ่งช่วง จึงสะท้อนวงเงินของสัญญาส่วนใหญ่ได้นิ่งกว่า")
+        st.caption("ใช้เฉพาะกลุ่มเล็กและกลางเมื่อเปิดเกณฑ์ปรับใหม่ · กลุ่มใหญ่และเกณฑ์เดิมใช้ฐานนิยมตามแนวทาง · "
+                   "ถ้าเปิด “ปรับขึ้นได้อย่างเดียว” และผลต่ำกว่าเกณฑ์เดิม ระบบใช้ระดับเดิม")
+
+        # ---- ลองกับข้อมูลจริง
+        c = get_contracts()
+        if c is None or c.empty:
+            return
+        sizes = c.groupby("agency").agg(n=("amount", "size"), total=("amount", "sum"))
+        sizes["tier"] = [size_tier(n, t, sa) for n, t in zip(sizes["n"], sizes["total"])]
+        cand = sizes[sizes["tier"] != "ใหญ่"].sort_values("n")
+        st.divider()
+        if cand.empty:
+            st.caption("ข้อมูลที่นำเข้าไม่มีหน่วยกลุ่มเล็กหรือกลาง")
+            return
+        ag = st.selectbox("ลองกับข้อมูลจริง", list(cand.index), key="f1_example_agency",
+                          format_func=lambda a: f"{a} ({cand.at[a, 'n']} สัญญา · กลุ่ม{cand.at[a, 'tier']})")
+        tier = cand.at[ag, "tier"]
+        bounds = sa["f1"][tier]
+        amounts = c.loc[c["agency"] == ag, "amount"].astype(float).sort_values().reset_index(drop=True)
+        lv = amounts.map(lambda a: 1 + sum(a > b for b in bounds))
+        labels = bracket_labels(bounds, "ล้านบาท", 1e6, 1e6)
+        cnt = lv.value_counts().reindex(range(1, 6), fill_value=0)
+        mode_lv = int(max(cnt[cnt == cnt.max()].index))
+        med = float(amounts.median())
+        med_lv = 1 + sum(med > b for b in bounds)
+        std_cnt = amounts.map(lambda a: 1 + sum(a > b for b in p1["f1_bounds"])).value_counts()
+        std_lv = int(max(std_cnt[std_cnt == std_cnt.max()].index))
+        st.dataframe(pd.DataFrame({"ระดับ": range(1, 6), f"ช่วงวงเงิน (ตารางกลุ่ม{tier})": labels,
+                                   "จำนวนสัญญา": cnt.values}), hide_index=True, width="stretch")
+        n = len(amounts)
+        pos = f"ฉบับที่ {n // 2 + 1} จาก {n}" if n % 2 else f"เฉลี่ยฉบับที่ {n // 2} และ {n // 2 + 1} จาก {n}"
+        m1, m2, m3 = st.columns(3)
+        m1.metric("ฐานนิยม", f"ระดับ {mode_lv}", help=f"ช่วง {labels[mode_lv - 1]} มีสัญญามากที่สุด {cnt.max()} ฉบับ")
+        m2.metric("ค่ากลาง", f"ระดับ {med_lv}", help=f"สัญญาตัวกลาง ({pos} เมื่อเรียงจากน้อยไปมาก) = {med / 1e6:,.2f} ล้านบาท")
+        m3.metric("เกณฑ์เดิม", f"ระดับ {std_lv}")
+        st.caption(f"สัญญาตัวกลาง = {pos} = {med / 1e6:,.2f} ล้านบาท → {labels[med_lv - 1]}")
+
+
+
+def _settings_size_adjust(p1):
+    """เกณฑ์ ปม.1 ข้อ 1-2 แยกตามขนาดหน่วยรับตรวจ"""
+    sa = p1["size_adjust"]
+    st.markdown("**เกณฑ์ข้อ 1–2 แยกตามขนาดหน่วยรับตรวจ** — กลุ่มเล็กและกลางใช้ช่วงตัวเลขของตัวเอง "
+                "กลุ่มใหญ่ใช้เกณฑ์เดิมด้านบน (เสนอผู้อำนวยการสำนักให้ความเห็นชอบก่อนใช้จริง)")
+    sa["enabled"] = st.toggle("ใช้เกณฑ์ข้อ 1–2 แยกตามขนาด", sa["enabled"])
+    if not sa["enabled"]:
+        return
+    basis = {"count": "จำนวนสัญญาในปี", "amount": "วงเงินรวมของสัญญาในปี"}
+    c1, c2 = st.columns([1, 1])
+    sa["basis"] = c1.radio("แบ่งกลุ่มตาม", list(basis), format_func=basis.get, horizontal=True,
+                           index=list(basis).index(sa["basis"]))
+    if sa["basis"] == "count":
+        cut = c2.text_input("เส้นแบ่ง เล็ก/กลาง, กลาง/ใหญ่ (สัญญา)", f"{sa['count_cuts'][0]}, {sa['count_cuts'][1]}")
+        unit, scale = "สัญญา", 1
+    else:
+        cut = c2.text_input("เส้นแบ่ง เล็ก/กลาง, กลาง/ใหญ่ (ล้านบาท)",
+                            f"{sa['amount_cuts'][0] / 1e6:g}, {sa['amount_cuts'][1] / 1e6:g}")
+        unit, scale = "ล้านบาท", 1e6
+    try:
+        a, b = [float(x) * scale for x in cut.split(",")][:2]
+        if b <= a:
+            raise ValueError
+        sa["count_cuts" if sa["basis"] == "count" else "amount_cuts"] = [int(a), int(b)] if scale == 1 else [a, b]
+    except ValueError:
+        st.error("เส้นแบ่งกลุ่มต้องเป็นตัวเลข 2 ค่า เรียงจากน้อยไปมาก")
+    st.caption(tier_description(sa))
+
+    st.caption("ขอบเขตระดับ 1–5 ใส่ 4 ค่าคั่นด้วย , (เช่น 10, 20, 30, 40 หมายถึง 1–10 / 11–20 / 21–30 / 31–40 / มากกว่า 40)")
+    for tier in ["เล็ก", "กลาง"]:
+        c1, c2 = st.columns(2)
+        t1 = c1.text_input(f"ข้อ 1 กลุ่ม{tier}: วงเงิน (ล้านบาท)", ", ".join(f"{x / 1e6:g}" for x in sa["f1"][tier]),
+                           key=f"sa_f1_{tier}")
+        t2 = c2.text_input(f"ข้อ 2 กลุ่ม{tier}: จำนวนสัญญา", ", ".join(str(x) for x in sa["f2"][tier]),
+                           key=f"sa_f2_{tier}")
+        try:
+            sa["f1"][tier] = _parse_bounds(t1, 1e6)
+            sa["f2"][tier] = _parse_bounds(t2, 1, as_int=True)
+        except ValueError:
+            st.error(f"กลุ่ม{tier}: ต้องใส่ตัวเลข 4 ค่า เรียงจากน้อยไปมาก")
+    stat = {"median": "วงเงินสัญญาตัวกลาง (ค่ามัธยฐาน) — แนะนำ", "mode": "ช่วงวงเงินที่มีจำนวนสัญญามากที่สุด (ตามเกณฑ์เดิม)"}
+    sa["f1_stat"] = st.radio("ข้อ 1 ของกลุ่มเล็ก/กลาง อ่านจาก", list(stat), format_func=stat.get,
+                             index=list(stat).index(sa.get("f1_stat", "median")),
+                             help="ช่วงวงเงินที่แคบลงทำให้ “ช่วงที่มีสัญญามากที่สุด” แกว่งได้มาก ค่ากลางไม่ขึ้นกับการแบ่งช่วง")
+    _f1_method_help(p1)
+    sa["no_decrease"] = st.checkbox("ระดับที่ได้ต้องไม่ต่ำกว่าเกณฑ์เดิม (ปรับขึ้นได้อย่างเดียว)", sa.get("no_decrease", True))
+
+
+
 def page_settings():
     st.header("5. ตั้งค่าเกณฑ์การประเมิน")
     st.caption("แนวทางอนุญาตให้ปรับเกณฑ์ได้ตามความเหมาะสม โดยเสนอผู้อำนวยการสำนักให้ความเห็นชอบ")
@@ -1152,6 +1497,8 @@ def page_settings():
                                                int(p1["specific_threshold"]), 100000)
     p1["dup_high_over"] = c2.number_input("คู่สัญญาซ้ำ: ระดับสูงเมื่อเกิน (สัญญา)", 2, 100, int(p1["dup_high_over"]))
     p1["select_top_n"] = c3.number_input("จำนวนหน่วยรับตรวจที่เสนอคัดเลือก", 1, 50, int(p1["select_top_n"]))
+
+    _settings_size_adjust(p1)
 
     st.subheader("แบบ ปม.2")
     c1, c2, c3 = st.columns(3)

@@ -1,7 +1,7 @@
 """คำนวณระดับความเสี่ยงอัตโนมัติและคะแนนรวม ตามแบบ ปม.1 / ปม.2"""
 import pandas as pd
 
-from .criteria import PM1_KEYS, PM2_KEYS, PM1_FACTORS, level_from_value
+from .criteria import PM1_KEYS, PM2_KEYS, bracket_labels, level_from_value, size_tier, tier_bounds
 
 BUDGET = {"เงินงบประมาณ", "งบกลาง"}
 NON_BUDGET = {"เงินนอกงบประมาณ"}
@@ -32,23 +32,34 @@ def compute_pm1_auto(contracts: pd.DataFrame, cfg: dict, agency_funds: dict = No
     """agency_funds = {หน่วยงาน: [กลุ่มแหล่งเงินที่ผู้ประเมินระบุตอนนำเข้า]} ใช้ร่วมกับปัจจัยข้อ 4"""
     p = cfg["pm1"]
     agency_funds = agency_funds or {}
-    f1_opts = PM1_FACTORS[0]["options"]
     rows = []
     for agency, g in contracts.groupby("agency", sort=False):
         amounts = g["amount"].astype(float)
         notes = []
 
-        # ปัจจัย 1
-        per_contract = amounts.map(lambda a: _bracket(a, p["f1_bounds"]))
-        if p["f1_mode"] == "max":
-            f1 = _bracket(amounts.max(), p["f1_bounds"])
-        else:
-            vc = per_contract.value_counts()
-            f1 = int(max(vc[vc == vc.max()].index))  # เสมอกันเลือกช่วงวงเงินสูงกว่า
-
-        # ปัจจัย 2
         n = len(g)
-        f2 = _bracket(n, p["f2_bounds"])
+        sa = p.get("size_adjust", {})
+        tier = size_tier(n, amounts.sum(), sa)
+
+        def f1_level(bounds, stat):
+            if stat == "max":
+                return _bracket(amounts.max(), bounds)
+            if stat == "median":
+                return _bracket(amounts.median(), bounds)
+            vc = amounts.map(lambda a: _bracket(a, bounds)).value_counts()
+            return int(max(vc[vc == vc.max()].index))  # เสมอกันเลือกช่วงวงเงินสูงกว่า
+
+        # ปัจจัย 1 และ 2: ค่าตามเกณฑ์เดิม (_std) เก็บไว้เปรียบเทียบเสมอ
+        f1_std, f2_std = f1_level(p["f1_bounds"], p["f1_mode"]), _bracket(n, p["f2_bounds"])
+        b1, b2 = tier_bounds(p, "f1", tier), tier_bounds(p, "f2", tier)
+        f1_tier, f2_tier = f1_std, f2_std
+        if sa.get("enabled") and tier != "ใหญ่":
+            f1_tier, f2_tier = f1_level(b1, sa.get("f1_stat", "median")), _bracket(n, b2)
+            f1, f2 = f1_tier, f2_tier
+            if sa.get("no_decrease", True):
+                f1, f2 = max(f1, f1_std), max(f2, f2_std)
+        else:
+            f1, f2 = f1_std, f2_std
 
         # ปัจจัย 4
         cats = set(g["fund_cat"]) | set(agency_funds.get(agency, []))
@@ -85,9 +96,16 @@ def compute_pm1_auto(contracts: pd.DataFrame, cfg: dict, agency_funds: dict = No
         rows.append({
             "agency": agency,
             "f1": f1, "f2": f2, "f3": 3, "f4": f4, "f5": 1, "f6": f6, "f7": f7,
+            "f1_std": f1_std, "f2_std": f2_std, "tier": tier, "f1_tier": f1_tier, "f2_tier": f2_tier,
+            "f1_std_desc": bracket_labels(p["f1_bounds"], "ล้านบาท", 1e6, 1e6)[f1_std - 1],
+            "f1_tier_desc": bracket_labels(b1, "ล้านบาท", 1e6, 1e6)[f1_tier - 1],
+            "f2_std_desc": bracket_labels(p["f2_bounds"], "สัญญา")[f2_std - 1],
+            "f2_tier_desc": bracket_labels(b2, "สัญญา")[f2_tier - 1],
             "n_contracts": n,
             "total_amount": amounts.sum(),
-            "f1_desc": f1_opts.get(f1, ""),
+            "f1_desc": bracket_labels(b1 if f1 != f1_std else p["f1_bounds"], "ล้านบาท", 1e6, 1e6)[f1 - 1],
+            "f2_desc": bracket_labels(b2 if f2 != f2_std else p["f2_bounds"], "สัญญา")[f2 - 1],
+            "median_amount": float(amounts.median()),
             "fund_desc": ", ".join(sorted(cats)),
             "method_desc": ", ".join(f"{k} {v}" for k, v in mc.value_counts().items()),
             "top_vendor": top_vendor,
@@ -102,8 +120,18 @@ def pm1_scores(levels: pd.DataFrame, weights) -> pd.DataFrame:
     for k, w in zip(PM1_KEYS, weights):
         df[f"{k}_w"] = df[k].astype(float) * w
     df["total"] = df[[f"{k}_w" for k in PM1_KEYS]].sum(axis=1).round(2)
-    df["rank"] = df["total"].rank(method="min", ascending=False).astype(int)
+    df["rank"] = df["total"].rank(method="dense", ascending=False).astype(int)
     return df.sort_values(["rank", "agency"]).reset_index(drop=True)
+
+
+def pm1_compare(levels: pd.DataFrame, weights) -> pd.DataFrame:
+    """เทียบคะแนน/อันดับ ระหว่างเกณฑ์ข้อ 1-2 เดิม กับเกณฑ์แยกตามขนาด (ข้ออื่นใช้ค่าเดียวกัน)"""
+    new = pm1_scores(levels, weights)
+    old = pm1_scores(levels.assign(f1=levels["f1_std"], f2=levels["f2_std"]), weights)
+    out = new[["agency", "tier", "n_contracts", "total_amount", "f1", "f2", "total", "rank"]].merge(
+        old[["agency", "f1", "f2", "total", "rank"]], on="agency", suffixes=("", "_std"))
+    out["rank_change"] = out["rank_std"] - out["rank"]  # + = ขึ้นอันดับ
+    return out.sort_values(["rank", "agency"]).reset_index(drop=True)
 
 
 # ================================================================ ปม.2
@@ -147,12 +175,12 @@ def pm2_scores(levels: pd.DataFrame, values: dict) -> pd.DataFrame:
     df["sum"] = df[[f"{k}_v" for k in PM2_KEYS]].sum(axis=1).round(2)
     df["avg"] = (df["sum"] / len(PM2_KEYS)).round(4)
     df["level"] = df["avg"].map(level_from_value)
-    df["rank"] = df["sum"].rank(method="min", ascending=False).astype(int)
+    df["rank"] = df["sum"].rank(method="dense", ascending=False).astype(int)
     return df.sort_values(["rank", "amount"], ascending=[True, False]).reset_index(drop=True)
 
 
 # ================================================================ สรุปความเห็น (ร่าง)
-def draft_pm1_summary(scores: pd.DataFrame, top_n: int) -> str:
+def draft_pm1_summary(scores: pd.DataFrame, top_n: int, size_note: bool = False) -> str:
     if scores.empty:
         return ""
     top = scores.head(top_n)
@@ -163,6 +191,8 @@ def draft_pm1_summary(scores: pd.DataFrame, top_n: int) -> str:
         + " และ ".join(parts)
         + f" มีค่าระดับความเสี่ยงสูงเป็นอันดับ {order} ตามลำดับ "
         "จึงเห็นควรคัดเลือกเป็นหน่วยรับตรวจสำหรับการตรวจสอบการจัดให้ได้มาซึ่งทรัพย์สินและการบริหารทรัพย์สินของรัฐ"
+        + (" ทั้งนี้ ปัจจัยข้อ 1–2 ใช้เกณฑ์แยกตามขนาดหน่วยรับตรวจ ตามหมายเหตุท้ายเกณฑ์ ปม.1 "
+           "เพื่อให้หน่วยรับตรวจขนาดเล็กได้รับการเปรียบเทียบกับหน่วยที่มีขนาดใกล้เคียงกัน" if size_note else "")
     )
 
 

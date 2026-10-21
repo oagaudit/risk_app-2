@@ -7,7 +7,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter as L
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from .criteria import PM1_FACTORS, PM2_FACTORS, PM1_KEYS, PM2_KEYS
+from .criteria import PM1_FACTORS, PM2_FACTORS, PM1_KEYS, PM2_KEYS, bracket_labels
 
 FONT = "TH SarabunIT๙"
 F = Font(name=FONT, size=14)
@@ -21,6 +21,11 @@ TOP_FILL = PatternFill("solid", fgColor="FDE9D9")
 CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
 LEFT = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
+
+
+def dense_rank(cell: str, rng: str) -> str:
+    """อันดับแบบไม่ข้ามลำดับ: คะแนนเท่ากันได้อันดับเดียวกัน อันดับถัดไปเรียงต่อ (1, 1, 2, 3)"""
+    return f"=SUMPRODUCT(({rng}>{cell})/COUNTIF({rng},{rng}))+1"
 
 def _title(ws, lines, last_col, form_code):
     for i, text in enumerate(lines, start=1):
@@ -47,7 +52,7 @@ def _box(ws, r1, c1, r2, c2, value=None, font=FB, fill=HEAD_FILL, align=CENTER):
     return cell
 
 
-def _footer(ws, row, last_col, summary, org):
+def _footer(ws, row, last_col, summary, org, note=None):
     ws.cell(row, 1, "สรุปความเห็น").font = FB
     ws.merge_cells(start_row=row + 1, start_column=2, end_row=row + 3, end_column=last_col)
     c = ws.cell(row + 1, 2, summary or "")
@@ -55,7 +60,9 @@ def _footer(ws, row, last_col, summary, org):
     ws.row_dimensions[row + 1].height = 30
     ws.cell(row + 4, 1, "หมายเหตุ").font = FB
     ws.cell(row + 5, 2, "ค่าที่แสดงเป็นตัวอักษรสีน้ำเงินสามารถแก้ไขได้ ระบบจะคำนวณผลรวมใหม่อัตโนมัติ").font = F
-    r = row + 7
+    if note:
+        ws.cell(row + 6, 2, note).font = F
+    r = row + 8
     mid = max(3, last_col // 2 + 1)
     rows = [
         ("ผู้ประเมิน" + "." * 50, "ผู้สอบทาน" + "." * 50),
@@ -77,8 +84,12 @@ def _setup_print(ws):
 
 
 # ------------------------------------------------------------------ ปม.1
-def _sheet_pm1(wb, pm1: pd.DataFrame, weights, cfg, summary, top_n):
-    ws = wb.create_sheet("ปม.1")
+def _sheet_pm1(wb, pm1: pd.DataFrame, weights, cfg, summary, top_n, sheet="ปม.1", std=False):
+    """std=True: แบบ ปม.1 ตามเกณฑ์เดิม (ข้อ 1-2 ใช้ค่าตามแนวทาง) ไว้ดูคู่กับเกณฑ์ปรับใหม่"""
+    if std:
+        from .scoring import pm1_scores
+        pm1 = pm1_scores(pm1.assign(f1=pm1["f1_std"], f2=pm1["f2_std"]), weights)
+    ws = wb.create_sheet(sheet)
     org = cfg["org"]
     n_f = len(PM1_FACTORS)
     last = 2 + n_f * 3 + 2  # + รวม + ลำดับ
@@ -111,7 +122,8 @@ def _sheet_pm1(wb, pm1: pd.DataFrame, weights, cfg, summary, top_n):
     for i, r in data.iterrows():
         row = first + i
         ws.cell(row, 1, i + 1)
-        ws.cell(row, 2, r["agency"])
+        tier_on = cfg["pm1"].get("size_adjust", {}).get("enabled") and "tier" in r and not std
+        ws.cell(row, 2, f"{r['agency']} (กลุ่ม{r['tier']})" if tier_on else r["agency"])
         res_cells = []
         for k_i, k in enumerate(PM1_KEYS):
             c = 3 + k_i * 3
@@ -120,8 +132,8 @@ def _sheet_pm1(wb, pm1: pd.DataFrame, weights, cfg, summary, top_n):
             ws.cell(row, c + 1, float(weights[k_i]))
             ws.cell(row, c + 2, f"={L(c)}{row}*{L(c + 1)}{row}")
             res_cells.append(f"{L(c + 2)}{row}")
-        ws.cell(row, last - 1, "=" + "+".join(res_cells))
-        ws.cell(row, last, f"=RANK({L(last - 1)}{row},${L(last - 1)}${first}:${L(last - 1)}${lastrow})")
+        ws.cell(row, last - 1, "=ROUND(" + "+".join(res_cells) + ",2)")
+        ws.cell(row, last, dense_rank(f"{L(last - 1)}{row}", f"${L(last - 1)}${first}:${L(last - 1)}${lastrow}"))
         is_top = int(r["rank"]) <= top_n
         for c in range(1, last + 1):
             cell = ws.cell(row, c)
@@ -141,8 +153,18 @@ def _sheet_pm1(wb, pm1: pd.DataFrame, weights, cfg, summary, top_n):
         ws.column_dimensions[L(c)].width = 8.5
     ws.column_dimensions[L(last - 1)].width = 11
     ws.freeze_panes = ws.cell(first, 3)
-    _footer(ws, lastrow + 2, last, summary, org)
+    note = ("ปัจจัยข้อ 1–2 ใช้เกณฑ์เดิมตามแนวทาง (ชีตนี้ใช้เปรียบเทียบกับชีต “ปม.1 เกณฑ์ปรับใหม่”)"
+            if std else _size_note(cfg))
+    _footer(ws, lastrow + 2, last, summary, org, note=note)
     _setup_print(ws)
+
+
+def _size_note(cfg):
+    sa = cfg["pm1"].get("size_adjust", {})
+    if not sa.get("enabled"):
+        return None
+    return ("ปัจจัยข้อ 1–2 ใช้เกณฑ์แยกตามขนาดหน่วยรับตรวจ (กลุ่มเล็ก/กลาง/ใหญ่ ระบุในวงเล็บท้ายชื่อหน่วยรับตรวจ) "
+            "ตามหมายเหตุท้ายเกณฑ์ ปม.1 รายละเอียดอยู่ในชีต “เกณฑ์” และผลเทียบกับเกณฑ์เดิมอยู่ในชีต “เปรียบเทียบเกณฑ์ข้อ1-2”")
 
 
 # ------------------------------------------------------------------ ปม.2
@@ -204,11 +226,11 @@ def _sheet_pm2(wb, pm2: pd.DataFrame, cfg, summary, top_n):
             ref = f"{L(c)}{row}"
             ws.cell(row, c + 1, f'=IF({ref}="สูง",{hi},IF({ref}="กลาง",{md},{lo}))')
             vals.append(f"{L(c + 1)}{row}")
-        ws.cell(row, cs, "=" + "+".join(vals))
+        ws.cell(row, cs, "=ROUND(" + "+".join(vals) + ",2)")
         ws.cell(row, cs + 1, f"={L(cs)}{row}/{len(PM2_KEYS)}")
         avg = f"{L(cs + 1)}{row}"
         ws.cell(row, cs + 2, f'=IF({avg}>0.7,"สูง",IF({avg}>0.3,"กลาง","ต่ำ"))')
-        ws.cell(row, cs + 3, f"=RANK({L(cs)}{row},${L(cs)}${first}:${L(cs)}${lastrow})")
+        ws.cell(row, cs + 3, dense_rank(f"{L(cs)}{row}", f"${L(cs)}${first}:${L(cs)}${lastrow}"))
         is_top = int(r["rank"]) <= top_n
         for c in range(1, last + 1):
             cell = ws.cell(row, c)
@@ -232,6 +254,78 @@ def _sheet_pm2(wb, pm2: pd.DataFrame, cfg, summary, top_n):
 
 
 # ------------------------------------------------------------------ เกณฑ์
+def _criteria_size_block(ws, r, p1):
+    """ตารางเกณฑ์ข้อ 1-2 แยกตามขนาด (ถ้าเปิดใช้)"""
+    sa = p1.get("size_adjust", {})
+    if not sa.get("enabled"):
+        return r
+    ws.column_dimensions["D"].width = 26
+    ws.cell(r, 1, "เกณฑ์ข้อ 1–2 แยกตามขนาดหน่วยรับตรวจ (ปรับตามหมายเหตุท้ายเกณฑ์ ปม.1)").font = FB
+    r += 1
+    if sa.get("basis", "count") == "count":
+        a, b = sa["count_cuts"]
+        ws.cell(r, 1, f"แบ่งกลุ่มตามจำนวนสัญญาในปี: เล็ก ≤ {a:,} · กลาง {a + 1:,}–{b:,} · ใหญ่ > {b:,} สัญญา").font = F
+    else:
+        a, b = [x / 1e6 for x in sa["amount_cuts"]]
+        ws.cell(r, 1, f"แบ่งกลุ่มตามวงเงินรวม: เล็ก ≤ {a:,.0f} · กลาง ≤ {b:,.0f} · ใหญ่ > {b:,.0f} ล้านบาท").font = F
+    r += 1
+    rules = ["กลุ่มใหญ่ใช้เกณฑ์เดิมตามแนวทาง"]
+    if sa.get("no_decrease", True):
+        rules.append("ระดับที่ได้ต้องไม่ต่ำกว่าเกณฑ์เดิม (ปรับขึ้นได้อย่างเดียว)")
+    if sa.get("f1_stat", "median") == "median":
+        rules.append("ข้อ 1 ของกลุ่มเล็ก/กลางใช้วงเงินสัญญาตัวกลาง (ค่ามัธยฐาน)")
+    ws.cell(r, 1, " · ".join(rules)).font = F
+    r += 1
+    for key, title, unit, scale in [("f1", "ข้อ 1 วงเงินสัญญา", "ล้านบาท", 1e6), ("f2", "ข้อ 2 จำนวนสัญญาใน 1 ปี", "สัญญา", 1)]:
+        ws.cell(r, 1, title).font = FB
+        for j, t in enumerate(["ระดับ", "กลุ่มเล็ก", "กลุ่มกลาง", "กลุ่มใหญ่ (เกณฑ์เดิม)"], start=1):
+            _box(ws, r + 1, j, r + 1, j, t)
+        cols = [bracket_labels(sa[key]["เล็ก"], unit, scale, 1e6 if scale != 1 else 1),
+                bracket_labels(sa[key]["กลาง"], unit, scale, 1e6 if scale != 1 else 1),
+                bracket_labels(p1[f"{key}_bounds"], unit, scale, 1e6 if scale != 1 else 1)]
+        for lv in range(5):
+            ws.cell(r + 2 + lv, 1, lv + 1).font = F
+            ws.cell(r + 2 + lv, 1).alignment = CENTER
+            for j, col in enumerate(cols, start=2):
+                c = ws.cell(r + 2 + lv, j, col[lv])
+                c.font, c.border = F, BOX
+            ws.cell(r + 2 + lv, 1).border = BOX
+        r += 8
+    return r
+
+
+def _sheet_compare(wb, pm1: pd.DataFrame, weights, top_n):
+    """ผลเทียบเกณฑ์ข้อ 1-2 เดิม vs แยกตามขนาด รายหน่วยรับตรวจ"""
+    from .scoring import pm1_compare
+    cmp = pm1_compare(pm1, weights)
+    ws = wb.create_sheet("เปรียบเทียบเกณฑ์ข้อ1-2")
+    ws["A1"], ws["A1"].font = "เปรียบเทียบผลการประเมิน ปม.1: เกณฑ์ข้อ 1–2 เดิม กับเกณฑ์แยกตามขนาดหน่วยรับตรวจ", FT
+    ws["A2"], ws["A2"].font = "ข้อ 3–7 ใช้ค่าเดียวกันทั้งสองแบบ · แถวที่ระบายสี = อยู่ในอันดับที่เสนอคัดเลือกตามเกณฑ์แยกขนาด", F
+    heads = ["อันดับใหม่", "หน่วยรับตรวจ", "กลุ่ม", "จำนวนสัญญา", "วงเงินรวม (ล้านบาท)", "ข้อ 1 เดิม", "ข้อ 1 ใหม่",
+             "ข้อ 2 เดิม", "ข้อ 2 ใหม่", "คะแนนเดิม", "คะแนนใหม่", "ส่วนต่าง", "อันดับเดิม", "อันดับเปลี่ยน"]
+    for j, t in enumerate(heads, start=1):
+        _box(ws, 4, j, 4, j, t)
+    for i, r in enumerate(cmp.itertuples(index=False), start=5):
+        vals = [r.rank, r.agency, r.tier, int(r.n_contracts), r.total_amount / 1e6, int(r.f1_std), int(r.f1),
+                int(r.f2_std), int(r.f2), float(r.total_std), float(r.total), None, int(r.rank_std), None]
+        for j, v in enumerate(vals, start=1):
+            c = ws.cell(i, j, v)
+            c.font, c.border = F, BOX
+            c.alignment = LEFT if j == 2 else CENTER
+            if r.rank <= top_n:
+                c.fill = TOP_FILL
+        ws.cell(i, 12, f"=K{i}-J{i}").number_format = '+0.00;-0.00;0.00'
+        ws.cell(i, 14, f"=M{i}-A{i}").number_format = '"▲"0;"▼"0;"–"'
+        for j in (10, 11):
+            ws.cell(i, j).number_format = "0.00"
+        ws.cell(i, 5).number_format = "#,##0.00"
+    for j, w in enumerate([10, 45, 8, 12, 16, 9, 9, 9, 9, 11, 11, 10, 11, 12], start=1):
+        ws.column_dimensions[L(j)].width = w
+    ws.row_dimensions[4].height = 40
+    ws.freeze_panes = "C5"
+    _setup_print(ws)
+
+
 def _sheet_criteria(wb, cfg):
     ws = wb.create_sheet("เกณฑ์")
     v = cfg["pm2"]["values"]
@@ -254,6 +348,7 @@ def _sheet_criteria(wb, cfg):
             ws.cell(r, 1, lv).font = F
             ws.cell(r, 2, desc).font = F
             r += 1
+    r = _criteria_size_block(ws, r + 1, cfg["pm1"])
     r += 1
     ws.cell(r, 1, "เกณฑ์ ปม.2 (สูง/กลาง/ต่ำ)").font = FB
     r += 1
@@ -273,6 +368,7 @@ def _sheet_criteria(wb, cfg):
     ws.column_dimensions["A"].width = 55
     ws.column_dimensions["B"].width = 60
     ws.column_dimensions["C"].width = 20
+    _setup_print(ws)
 
 
 def _sheet_data(wb, contracts: pd.DataFrame, pm1_detail: pd.DataFrame):
@@ -308,7 +404,16 @@ def build_workbook(cfg, pm1=None, pm1_summary="", pm2=None, pm2_summary="",
     wb = Workbook()
     wb.remove(wb.active)
     if pm1 is not None and not pm1.empty:
-        _sheet_pm1(wb, pm1, weights or cfg["pm1"]["weights"], cfg, pm1_summary, cfg["pm1"]["select_top_n"])
+        w, top = weights or cfg["pm1"]["weights"], cfg["pm1"]["select_top_n"]
+        if cfg["pm1"].get("size_adjust", {}).get("enabled") and "f1_std" in pm1:
+            # เปิดเกณฑ์ปรับใหม่: ได้แบบ ปม.1 สองชีตไว้ดูคู่กัน + ชีตเปรียบเทียบ
+            from .scoring import draft_pm1_summary, pm1_scores
+            std_scores = pm1_scores(pm1.assign(f1=pm1["f1_std"], f2=pm1["f2_std"]), w)
+            _sheet_pm1(wb, pm1, w, cfg, pm1_summary, top, sheet="ปม.1 เกณฑ์ปรับใหม่")
+            _sheet_pm1(wb, pm1, w, cfg, draft_pm1_summary(std_scores, top), top, sheet="ปม.1 เกณฑ์เดิม", std=True)
+            _sheet_compare(wb, pm1, w, top)
+        else:
+            _sheet_pm1(wb, pm1, w, cfg, pm1_summary, top)
     if pm2 is not None and not pm2.empty:
         _sheet_pm2(wb, pm2, cfg, pm2_summary, cfg["pm2"]["select_top_n"])
     _sheet_criteria(wb, cfg)
