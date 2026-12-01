@@ -60,16 +60,23 @@ def load_store():
     return store
 
 
-def stored_summary(sec, n):
-    """ข้อความสรุปที่ผู้ใช้แก้ไว้ — ใช้ได้เฉพาะเมื่อจำนวนที่เสนอคัดเลือกยังเท่าเดิม ถ้าเปลี่ยนจำนวนให้ใช้ร่างใหม่"""
+def stored_summary(sec, draft):
+    """ข้อความสรุปที่ผู้ใช้แก้ไว้ — ใช้ได้เฉพาะเมื่อผลประเมินยังเหมือนตอนที่แก้ (ร่างของระบบยังเป็นข้อความเดิม)
+    ถ้าเปลี่ยนหน่วยงาน ตัวกรอง ระดับความเสี่ยง หรือจำนวนที่คัดเลือก ร่างจะเปลี่ยน แล้วใช้ร่างใหม่แทน
+    (กันไม่ให้สรุปยังเอ่ยถึงหน่วยงานหรือจำนวนสัญญาของการเลือกครั้งก่อน)"""
     text = st.session_state.store.get(f"{sec}_summary") or ""
-    return text if text and st.session_state.store.get(f"{sec}_summary_n") == n else ""
+    return text if text and st.session_state.store.get(f"{sec}_summary_base") == draft else ""
 
 
-def keep_summary(sec, text, n):
+def keep_summary(sec, text, draft):
     st.session_state.store[f"{sec}_summary"] = text
-    st.session_state.store[f"{sec}_summary_n"] = n
+    st.session_state.store[f"{sec}_summary_base"] = draft
     save_store()
+
+
+def _summ_key(sec, draft):
+    """คีย์ของช่องข้อความ เปลี่ยนตามร่าง เพื่อให้ช่องแสดงร่างใหม่ทันทีเมื่อผลประเมินเปลี่ยน"""
+    return f"{sec}_summ_" + hashlib.md5(draft.encode()).hexdigest()[:10]
 
 
 def save_store():
@@ -639,7 +646,8 @@ def _pm1_results(scores, cmp, top_n, on):
     st.plotly_chart(fig, width="stretch")
     if on:
         st.caption("แท่ง = คะแนนตามเกณฑ์ใหม่ · ขีดแดง = คะแนนตามเกณฑ์เดิม · สีเข้ม = เสนอคัดเลือก")
-        summ = stored_summary("pm1", top_n) or draft_pm1_summary(scores, top_n, size_note=True)
+        d1 = draft_pm1_summary(scores, top_n, size_note=True)
+        summ = stored_summary("pm1", d1) or d1
         st.download_button("ดาวน์โหลด ปม.1 สองเกณฑ์ไว้ดูคู่กัน (Excel)",
                            build_workbook(cfg, scores, summ, None, "", None, cfg["pm1"]["weights"]),
                            f"ปม1_เทียบเกณฑ์เดิม-ใหม่_{cfg['org']['fiscal_year']}.xlsx",
@@ -734,10 +742,10 @@ def _pm1_detail(scores, cmp, auto, contracts, weights, sa):
 
 def _pm1_summary(scores, top_n, on):
     draft = draft_pm1_summary(scores, top_n, size_note=on)
-    cur = stored_summary("pm1", top_n) or draft
-    text = st.text_area("ข้อความสรุปความเห็น (แก้ไขได้ บันทึกอัตโนมัติ)", cur, height=150, key=f"pm1_summ_{top_n}")
+    cur = stored_summary("pm1", draft) or draft
+    text = st.text_area("ข้อความสรุปความเห็น (แก้ไขได้ บันทึกอัตโนมัติ)", cur, height=150, key=_summ_key("pm1", draft))
     if text != cur:
-        keep_summary("pm1", text, top_n)
+        keep_summary("pm1", text, draft)
     if st.button("ใช้ร่างที่ระบบสร้างใหม่", key="redraft1"):
         ss.store["pm1_summary"] = ""
         save_store()
@@ -885,10 +893,11 @@ def page_pm2():
 
     st.subheader("สรุปความเห็น")
     draft = draft_pm2_summary(scores, top_n)
-    cur = stored_summary("pm2", top_n) or draft
-    text = st.text_area("แก้ไขข้อความได้ (บันทึกอัตโนมัติ)", cur, height=110, key=f"pm2_summ_{top_n}")
+    cur = stored_summary("pm2", draft) or draft
+    text = st.text_area("แก้ไขข้อความได้ (บันทึกอัตโนมัติ)", cur, height=110, key=_summ_key("pm2", draft))
     if text != cur:
-        keep_summary("pm2", text, top_n)
+        keep_summary("pm2", text, draft)
+    st.caption("ถ้าเปลี่ยนหน่วยงาน ตัวกรอง หรือระดับความเสี่ยง ระบบจะสร้างร่างใหม่ให้ตามผลล่าสุด (ข้อความที่แก้ไว้กับผลเดิมจะไม่ถูกใช้)")
     if st.button("ใช้ร่างสรุปที่ระบบสร้างใหม่", key="redraft2"):
         ss.store["pm2_summary"] = ""
         save_store()
@@ -932,9 +941,10 @@ def page_export():
         st.caption(f"ชีต ปม.2: {len(pm2):,} จาก {n_all:,} สัญญา · "
                    + ("ทุกสัญญา" if len(pm2) == n_all else f"ตัดที่ {n2:,} สัญญาแรกตามที่กำหนดในหน้า 5")
                    + " · เรียงตามคะแนนรวม (เท่ากันเรียงวงเงินมากก่อน)")
-    s1 = stored_summary("pm1", cfg["pm1"]["select_top_n"]) or draft_pm1_summary(pm1, cfg["pm1"]["select_top_n"],
-                                                          size_note=cfg["pm1"]["size_adjust"]["enabled"])
-    s2 = stored_summary("pm2", cfg["pm2"]["select_top_n"]) or (draft_pm2_summary(pm2, cfg["pm2"]["select_top_n"]) if pm2 is not None else "")
+    d1 = draft_pm1_summary(pm1, cfg["pm1"]["select_top_n"], size_note=cfg["pm1"]["size_adjust"]["enabled"])
+    s1 = stored_summary("pm1", d1) or d1
+    d2 = draft_pm2_summary(pm2, cfg["pm2"]["select_top_n"]) if pm2 is not None else ""
+    s2 = stored_summary("pm2", d2) or d2
     st.markdown(f"ไฟล์จะประกอบด้วยชีต **ปม.1** ({len(pm1)} หน่วยงาน), "
                 f"**ปม.2** ({0 if pm2 is None else len(pm2)} สัญญา), **เกณฑ์** และ **ข้อมูลประกอบ** "
                 "— ในไฟล์มีสูตรคำนวณ แก้ระดับความเสี่ยงใน Excel แล้วผลรวมจะคำนวณใหม่เอง")

@@ -197,12 +197,14 @@ def draft_pm1_summary(scores: pd.DataFrame, top_n: int, size_note: bool = False)
 
 
 def draft_pm2_summary(scores: pd.DataFrame, top_n: int) -> str:
-    if scores.empty:
+    """ร่างสรุปความเห็น ปม.2 จากสัญญาที่อยู่ในแบบจริง (ชื่อหน่วยงานและจำนวนตรงกับตาราง)"""
+    if scores is None or scores.empty:
         return ""
     top = scores.head(top_n)
     agencies = " และ ".join(dict.fromkeys(top["agency"]))
+    n_top = int((top["rank"] == top["rank"].min()).sum())
     return (
         f"จากการประเมินความเสี่ยงเพื่อคัดเลือกสัญญา เพื่อการตรวจสอบการจัดให้ได้มาซึ่งทรัพย์สินและการบริหารทรัพย์สินของรัฐ "
-        f"ของ {agencies} พบ {len(top)} สัญญาที่มีค่าความเสี่ยงสูงสุด "
+        f"ของ {agencies} จำนวน {len(top):,} สัญญา พบ {n_top:,} สัญญาที่มีค่าความเสี่ยงสูงสุด (ลำดับที่ 1) "
         "ซึ่งควรได้รับการตรวจสอบการปฏิบัติตามกฎหมายต่อไป"
     )
